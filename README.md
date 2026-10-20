@@ -106,7 +106,7 @@ pyinstaller --onefile --windowed --collect-all scrapling --collect-all lxml --co
 - v2.10.0：新增 AI 生成提示词（中英文双语，同名 txt 保存）
 - v2.9.0：新增 AI 智能过滤（本地 Qwen 视觉模型，自动删除无关图），支持模型预设切换
 - v2.8.6：修复 CDP 模式多线程共用标签页冲突（每个线程独立标签页）
-- 完整迭代历史：v1.1.0 → v3.1.15（当前发布版 v3.1.15，源码与 exe 都在仓库根目录）
+- 完整迭代历史：v1.1.0 → v3.1.40（当前发布版 v3.1.40，源码与 exe 都在仓库根目录；Release 资产 `WebGrabber_GUI_v3.1.40.exe`）
 
 ## v2.12.0（AI 助手模式）
 - AI 对话页签可直接提要求操作软件：
