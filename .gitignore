@@ -4,7 +4,7 @@ build_v*/
 /dist/
 *.spec
 *.exe
-!/全能网页助手_GUI_v3.1.15.exe
+!/全能网页助手_GUI_v3.1.40.exe
 *.pdb
 __pycache__/
 *.py[cod]
@@ -39,6 +39,8 @@ relax_*.py
 replace_*.py
 grep_*.ps1
 tuiimg_*.html
+*_watchdog.*
+run_watchdog.bat
 
 # ===== 其他项目目录 =====
 /Chnchts/

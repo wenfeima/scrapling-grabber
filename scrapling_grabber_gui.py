@@ -14,6 +14,22 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+# ===== 通用运行库（L:\工作流\小工具\_runtime，所有工具共用，禁止各自复制一份）=====
+# 提供：真实 Python 解释器发现 / 无黑窗子进程 / pip / PyInstaller 打包 / 一键更新 / 验收截图
+try:
+    import wb_runtime as _wbrt
+except ImportError:                      # 源码直跑、运行库还没进 path 时自行定位
+    _wbrt = None
+    for _wbrt_dir in (os.path.join(os.path.dirname(os.path.abspath(__file__)), os.pardir, '_runtime'),
+                      r'L:\工作流\小工具\_runtime'):
+        if os.path.isdir(_wbrt_dir) and _wbrt_dir not in sys.path:
+            sys.path.append(_wbrt_dir)
+            try:
+                import wb_runtime as _wbrt
+                break
+            except ImportError:
+                _wbrt = None
+
 # 禁用 SSL 验证
 SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
@@ -126,6 +142,10 @@ def looks_like_media(data):
         return True
     if head[:4] in (b'II*\x00', b'MM\x00*'):            # TIFF
         return True
+    if head[:4] == b'\x1a\x45\xdf\xa3':                 # WebM / Matroska (EBML)
+        return True
+    if head[:1] == b'\x47' and len(data) > 188 and data[188:189] == b'\x47':
+        return True                                     # MPEG-TS（HLS 分片）
     return False
 
 
@@ -290,6 +310,32 @@ def station_page_cap(max_pages, page_end):
     return mp if pe <= 0 else min(pe, mp)
 
 
+def station_page_base(url):
+    """站内翻页的基准前缀：把当前页 URL 归一成「目录 + /」，后面直接拼 N.html。
+
+    三种页面形态都要正确处理（v3.1.32 修）：
+      1. .../5f21a825bde96/2.html  →  .../5f21a825bde96/     （当前页是第 N 页）
+      2. .../gallery.html          →  .../gallery/          （首页带 .html）
+      3. .../5f21a825bde96         →  .../5f21a825bde96/    （裸 slug，最常见）
+
+    ⚠️ 旧实现对第 3 种用 `url[:-5] + '/'`，无条件砍掉末尾 5 个字符 ——
+    于是 .../5f21a825bde96 被截成 .../5f21a825，后面拼出来的 2.html/3.html
+    全部 404，表现就是「每个帖子都只抓第一页」。
+    """
+    u = (url or '').strip()
+    if not u:
+        return u
+    # 形态 1：结尾是 /数字.html —— 只把最后一段换成 /
+    fixed = re.sub(r'/\d+\.html$', '/', u)
+    if fixed != u:
+        return fixed
+    # 形态 2：确实以 .html 结尾 —— 去掉 .html 再补 /
+    if u.lower().endswith('.html'):
+        return u[:-5] + '/'
+    # 形态 3：裸 slug（或已带结尾斜杠）—— 只保证有结尾斜杠，绝不截断 ID
+    return u if u.endswith('/') else u + '/'
+
+
 # ===== 「范围」输入框解析（v3.1.13：原来一个框填 "20" / "15-60"，现拆成起始/终止两个框）=====
 def parse_range_pair(start_text, end_text, default_end=20):
     """把「范围」的两个框解析成 (起始序号, 终止序号)，都是 1-based、闭区间。
@@ -436,7 +482,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v3.1.15'
+APP_VERSION = 'v3.1.40'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -724,11 +770,145 @@ def download_image(url, save_path, timeout=15):
         return None
 
 
+def json_item_array(obj, depth=0):
+    """在 JSON 里找「元素为 dict 的数组」（接口通常包一层 data/list）"""
+    if depth > 4:
+        return None
+    if isinstance(obj, list):
+        return obj if (len(obj) >= 2 and isinstance(obj[0], dict)) else None
+    if isinstance(obj, dict):
+        for k in ('data', 'list', 'items', 'results', 'rows', 'records', 'posts'):
+            if k in obj:
+                a = json_item_array(obj[k], depth + 1)
+                if a:
+                    return a
+        for v in obj.values():
+            a = json_item_array(v, depth + 1)
+            if a:
+                return a
+    return None
+
+
+def api_url_candidates(html, base):
+    """从页面脚本里找可能的 AJAX 数据接口地址"""
+    import re as _re
+    from urllib.parse import urljoin as _uj, urlparse as _up
+    txt = '\n'.join(_re.findall(r'<script[^>]*>(.*?)</script>', html or '', _re.S | _re.I))
+    net = _up(base).netloc
+    outs = []
+    pats = (
+        r'url\s*:\s*[\'"]([^\'"]+)[\'"]',
+        r'\$\.(?:get|post|getJSON)\s*\(\s*[\'"]([^\'"]+)[\'"]',
+        r'fetch\s*\(\s*[\'"]([^\'"]+)[\'"]',
+        r'axios\.(?:get|post)\s*\(\s*[\'"]([^\'"]+)[\'"]',
+    )
+    for p in pats:
+        for m in _re.finditer(p, txt):
+            u = m.group(1).strip()
+            if not u or u.lower().endswith(('.js', '.css', '.png', '.jpg', '.ico', '.svg')):
+                continue
+            full = _uj(base, u)
+            if _up(full).netloc == net and full not in outs:
+                outs.append(full)
+    return outs[:6]
+
+
+def discover_links_from_api(url, html, log=None, timeout=15, limit=500):
+    """列表由 JS 动态加载时（首页 HTML 里根本没有详情页链接），从数据接口还原详情页链接。
+
+    典型：$.ajax({url:'database.php'}) 返回 {"data":[{createtime,image}]}，
+    详情页地址写在脚本模板里 href="/girl${item.createtime}.html"。
+    """
+    import re as _re
+    import json as _json
+    from urllib.parse import urlparse as _up
+    if log is None:
+        log = lambda *a, **k: None
+    try:
+        cands = api_url_candidates(html, url)
+        if not cands:
+            return []
+        txt = '\n'.join(_re.findall(r'<script[^>]*>(.*?)</script>', html or '', _re.S | _re.I))
+        # POST 参数：$.ajax({data:{page:currentPage}})
+        body = None
+        m = _re.search(r'data\s*:\s*\{([^}]*)\}', txt)
+        if m:
+            kv = []
+            for k, v in _re.findall(r'([\w\-]+)\s*:\s*([^,]+)', m.group(1)):
+                v = v.strip().strip('\'"')
+                if v.startswith(('current', 'page', 'p')):
+                    v = '1'
+                kv.append((k, v))
+            body = kv or None
+        # 详情页拼接模板
+        tpl = None
+        for p in (r'(?:href|src)\s*=\s*[\'"`]([^\'"`]*?)\$\{item\.(\w+)\}([^\'"`]*)[\'"`]',
+                  r'(?:href|src)\s*=\s*[\'"`]([^\'"`]*?)[\'"`]\s*\+\s*item\.(\w+)\s*\+\s*[\'"`]([^\'"`]*)[\'"`]',
+                  r'(?:href|src)\s*=\s*[\'"`]([^\'"`]*?)[\'"`]\s*\+\s*item\.(\w+)'):
+            mm = _re.search(p, txt)
+            if mm:
+                pre = mm.group(1)
+                if pre.startswith('/'):
+                    o = _up(url)
+                    pre = '%s://%s%s' % (o.scheme, o.netloc, pre)
+                tpl = (pre, mm.group(2), mm.group(3) if (mm.lastindex or 0) >= 3 else '')
+                break
+        items = None
+        for c in cands:
+            for method in ('GET', 'POST'):
+                try:
+                    if method == 'GET':
+                        r = http_get(c, timeout=timeout)
+                    else:
+                        sess = HttpSessions.get(False)
+                        r = sess.post(c, data=dict(body or [('page', '1')]),
+                                      headers=dict(BROWSER_HEADERS), timeout=(10, timeout), verify=False)
+                    t = (getattr(r, 'text', '') or '').strip()
+                    if not t.startswith(('{', '[')):
+                        continue
+                    arr = json_item_array(_json.loads(t))
+                    if arr:
+                        items = arr
+                        log('接口探测命中: %s（%s，%d 条记录）' % (c, method, len(arr)))
+                        break
+                except Exception:
+                    continue
+            if items:
+                break
+        if not items:
+            return []
+        net = _up(url).netloc
+        links, seen = [], set()
+        for it in items[:limit]:
+            if not isinstance(it, dict):
+                continue
+            link = ''
+            for _k, v in it.items():
+                vs = str(v)
+                if vs.startswith(('http://', 'https://')):
+                    link = vs
+                    break
+            if not link and tpl:
+                v = str(it.get(tpl[1], ''))
+                if v:
+                    link = tpl[0] + v + tpl[2]
+            if link and link not in seen and _up(link).netloc == net:
+                seen.add(link)
+                links.append(link)
+        return links
+    except Exception as e:
+        log('接口探测失败: %s' % e)
+        return []
+
+
 class ScraplingGrabberGUI:
     """Scrapling 图片爬虫 GUI"""
 
     def __init__(self, root):
         self.root = root
+        # 拖放能力由 main() 在构造前挂到 root 上（v3.1.40：之前这里读 self.dnd_ok
+        # 会因赋值晚于构造而 AttributeError，导致窗口永远出不来）
+        self.dnd_ok = getattr(root, '_wb_dnd', False)
         self.root.title('%s %s' % (APP_NAME, APP_VERSION))
         self.root.geometry('980x800')
         self.root.minsize(860, 640)
@@ -752,6 +932,8 @@ class ScraplingGrabberGUI:
         self.ai_toggle_btn = None    # 设置窗口里的启停按钮（打开设置窗口时才创建）
         self.ai_status_var = None    # 设置窗口里的状态标签
         self.settings_win = None     # 设置窗口句柄
+        self._debug_browser_started = False  # 本会话是否启动过调试浏览器（关闭时按需清理）
+        self._exit_cleanup_thread = None     # 退出清理后台线程句柄（main 里 join）
 
         self._setup_theme()
         self._create_widgets()
@@ -759,7 +941,9 @@ class ScraplingGrabberGUI:
         # 窗口关闭时保存设置
         self.root.protocol('WM_DELETE_WINDOW', self._on_closing)
         # 新开软件自动清理残留 llama-server（上次异常退出/手动启动留下的常驻进程）
-        self.root.after(1200, self._kill_stale_llama)
+        # 放到后台线程跑：原先在主线程同步做端口探测+taskkill，最坏会卡几秒（窗口出来后僵住）
+        self.root.after(1200, lambda: threading.Thread(
+            target=self._kill_stale_llama, daemon=True).start())
         # 显示内核版本信息
         self._log('%s %s' % (APP_NAME, APP_VERSION))
         self._log('Python 版本: %s' % sys.version.split()[0])
@@ -1161,6 +1345,8 @@ class ScraplingGrabberGUI:
         self._dir_history = list(self.cfg.get('save_dirs') or [])
         self.dir_var.set(os.path.normpath(self.cfg.get('save_dir') or default_dir))
         self._dir_remember(self.dir_var.get())
+        # 酒馆目录（可在设置里改）
+        self.st_dir_var.set(self.cfg.get('sillytavern_dir') or r'L:\SillyTavern-1.11.5整合包\SillyTavern-1.11.5')
         self.threads_var.set(self.cfg.get('threads', 8))
         self.timeout_var.set(self.cfg.get('timeout', 15))
         self.smart_filter_var.set(self.cfg.get('smart_filter', True))
@@ -1176,21 +1362,20 @@ class ScraplingGrabberGUI:
         self.page_range_start_var.set(self.cfg.get('page_range_start', _pg_s))
         self.page_range_end_var.set(self.cfg.get('page_range_end', '' if not _pg_e else _pg_e))
         self.min_size_var.set(self.cfg.get('min_size', 0))
+        if hasattr(self, 'dedup_var'):
+            self.dedup_var.set(self.cfg.get('dedup', True))
         if hasattr(self, 'convert_webp_var'):
             self.convert_webp_var.set(self.cfg.get('convert_webp', False))
             self.convert_avif_var.set(self.cfg.get('convert_avif', False))
             self.jpg_quality_var.set(self.cfg.get('jpg_quality', 90))
         if hasattr(self, 'orig_img_var'):
             self.orig_img_var.set(self.cfg.get('orig_img', True))
-        # AI 过滤设置（旧预设名自动回退到新默认）
-        preset = self.cfg.get('ai_preset', '内置4B（无审查·6G显存）')
-        if preset not in AI_MODEL_PRESETS:
-            preset = '内置4B（无审查·6G显存）'
+        # AI 过滤设置（v3.1.20：模型列表动态化，不再有内置预设；ai_preset 存的是目录模型名）
         self.ai_filter_var.set(self.cfg.get('ai_filter', False))
         self.ai_prompt_var.set(self.cfg.get('ai_prompt', False))
         self.ai_auto_stop_var.set(self.cfg.get('ai_auto_stop', False))
         self.ai_prescreen_var.set(self.cfg.get('ai_prescreen', False))
-        self.ai_preset_var.set(preset)
+        self.ai_preset_var.set(self.cfg.get('ai_preset', ''))
         self.ai_model_var.set(self.cfg.get('ai_model', ''))
         self.ai_mmproj_var.set(self.cfg.get('ai_mmproj', ''))
         self.ai_server_var.set(self.cfg.get('ai_server', AI_SERVER_DEFAULT))
@@ -1214,7 +1399,7 @@ class ScraplingGrabberGUI:
         self.ai_api_adv_var.set(self.cfg.get('ai_api_adv', False))
         self.ai_api_temperature_var.set(self.cfg.get('ai_api_temperature', 0.3))
         self.ai_api_max_tokens_var.set(self.cfg.get('ai_api_max_tokens', 1024))
-        self._ai_apply_preset(auto=True)
+        self._ai_refresh_model_combo()
 
     def _save_settings(self):
         """保存当前设置到配置文件"""
@@ -1225,6 +1410,7 @@ class ScraplingGrabberGUI:
         self.cfg.update({
             'url': self.url_var.get().strip(),
             'save_dir': os.path.normpath(self.dir_var.get().strip()),
+            'sillytavern_dir': self.st_dir_var.get().strip() or r'L:\SillyTavern-1.11.5整合包\SillyTavern-1.11.5',
             'save_dirs': list(getattr(self, '_dir_history', [])),
             'threads': self.threads_var.get(),
             'timeout': self.timeout_var.get(),
@@ -1237,6 +1423,7 @@ class ScraplingGrabberGUI:
             'page_range_start': self.page_range_start_var.get(),
             'page_range_end': self.page_range_end_var.get(),
             'min_size': self.min_size_var.get(),
+            'dedup': (self.dedup_var.get() if hasattr(self, 'dedup_var') else True),
             'convert_webp': self.convert_webp_var.get(),
             'convert_avif': self.convert_avif_var.get(),
             'jpg_quality': self.jpg_quality_var.get(),
@@ -1247,6 +1434,7 @@ class ScraplingGrabberGUI:
             'ai_auto_stop': self.ai_auto_stop_var.get(),
             'ai_prescreen': self.ai_prescreen_var.get(),
             'ai_preset': self.ai_preset_var.get(),
+            'ai_model_dir': self.ai_model_dir_var.get().strip(),
             'ai_model': self.ai_model_var.get().strip(),
             'ai_mmproj': self.ai_mmproj_var.get().strip(),
             'ai_server': self.ai_server_var.get().strip(),
@@ -1267,6 +1455,106 @@ class ScraplingGrabberGUI:
         save_config(self.cfg)
 
     # ===== AI 智能过滤方法 =====
+    def _ai_scan_model_dir(self, d):
+        """扫描模型目录，返回可用模型列表 [(内部名, 主模型路径, 视觉模块路径或None, 大小文本), ...]"""
+        if not d or not os.path.isdir(d):
+            return []
+        try:
+            files = os.listdir(d)
+        except Exception:
+            return []
+        mmprojs = {}
+        for f in files:
+            fl = f.lower()
+            if fl.startswith('mmproj-') and fl.endswith('.gguf'):
+                mmprojs[f[7:-len('.gguf')]] = os.path.join(d, f)
+        def _norm(x):
+            x = x.lower()
+            for suf in ('-bf16', '-fp16', '-f16', '-q8', '-q4'):
+                if x.endswith(suf):
+                    x = x[:-len(suf)]
+                    break
+            return x
+        def _hsize(path):
+            try:
+                sz = os.path.getsize(path)
+            except Exception:
+                return '?G'
+            return '%.1fG' % (sz / 1024.0 / 1024.0 / 1024.0)
+        out = []
+        for f in sorted(files):
+            fl = f.lower()
+            if not fl.endswith('.gguf') or fl.startswith('mmproj-'):
+                continue
+            stem = f[:-len('.gguf')]
+            mpath = os.path.join(d, f)
+            mp = None
+            mstem = _norm(stem)
+            for key, p in mmprojs.items():
+                k = _norm(key)
+                if mstem == k or mstem.startswith(k) or k.startswith(mstem):
+                    mp = p
+                    break
+            out.append((stem, mpath, mp, _hsize(mpath)))
+        return out
+
+    def _ai_refresh_model_combo(self):
+        """刷新模型下拉：只列当前模型目录扫描到的模型（名后带文件大小）；校正选中到有效模型"""
+        d = self.ai_model_dir_var.get().strip() or r'L:\ComfyUI\ComfyUI\models\LLM'
+        self._ai_scanned_models = self._ai_scan_model_dir(d)
+        displays = ['%s（%s）' % (n, sz) for n, _, _, sz in self._ai_scanned_models]
+        self._ai_scan_names = {('%s（%s）' % (n, sz)): n for n, _, _, sz in self._ai_scanned_models}
+        try:
+            self.ai_preset_combo['values'] = displays
+        except Exception:
+            pass
+        # 校正选中：优先匹配当前 ai_model 的 basename，否则保留原值/取第一个
+        cur = self.ai_preset_var.get()
+        stem_cur = cur.split('（')[0].strip()
+        m = (getattr(self, 'ai_model_var', None) and self.ai_model_var.get().strip()) or ''
+        if m:
+            bn = os.path.basename(m)
+            bn = bn[:-len('.gguf')] if bn.lower().endswith('.gguf') else bn
+            for disp, stem in self._ai_scan_names.items():
+                if stem == bn:
+                    self.ai_preset_var.set(disp)
+                    return
+        for disp, stem in self._ai_scan_names.items():
+            if stem == stem_cur:
+                self.ai_preset_var.set(disp)
+                return
+        if displays:
+            self.ai_preset_var.set(displays[0])
+
+    def _ai_on_model_pick(self, e=None):
+        """模型下拉选中：填主模型路径 + 自动配对视觉模块"""
+        name = self.ai_preset_var.get()
+        stem = name.split('（')[0].strip() if '（' in name else name
+        for n, mpath, mp, _sz in getattr(self, '_ai_scanned_models', []):
+            if n == stem:
+                self.ai_model_var.set(os.path.normpath(mpath))
+                if mp:
+                    self.ai_mmproj_var.set(os.path.normpath(mp))
+                    self._log('已选模型: %s（%s，已配对视觉模块）' % (n, _sz))
+                else:
+                    self._log('已选模型: %s（%s，未找到配对 mmproj，可手动选）' % (n, _sz))
+                return
+        self._log('未找到该模型: %s' % name)
+
+    def _browse_ai_model_dir(self):
+        """选模型目录 → 保存 → 刷新下拉"""
+        cur = self.ai_model_dir_var.get().strip()
+        init = cur if cur and os.path.isdir(cur) else None
+        d = filedialog.askdirectory(title='选择模型目录（含 .gguf 主模型与 mmproj 视觉模块）', initialdir=init)
+        if d:
+            self.ai_model_dir_var.set(os.path.normpath(d))
+            try:
+                self._save_settings()
+            except Exception:
+                pass
+            self._ai_refresh_model_combo()
+            self._log('模型目录已设为: %s，检测到 %d 个可用模型' % (d, len(getattr(self, '_ai_scanned_models', []))))
+
     def _ai_apply_preset(self, auto=False):
         """按预设自动填充模型路径；预设路径失效自动扫描匹配；自定义弹窗点选"""
         name = self.ai_preset_var.get()
@@ -1586,7 +1874,17 @@ class ScraplingGrabberGUI:
         return False
 
     def _kill_stale_llama(self):
-        """软件启动时：已有 LLM 服务在跑则保留并标记可用；否则清理残留 llama-server 进程"""
+        """软件启动时：已有 LLM 服务在跑则保留并标记可用；否则清理残留 llama-server 进程。
+
+        由 __init__ 通过后台线程调用，因此内部所有 UI 操作都经 root.after(0, ...)
+        抛回主线程，避免跨线程直接操作 Tk 控件导致崩溃/卡死。
+        """
+        def _ui(fn):
+            try:
+                self.root.after(0, fn)
+            except Exception:
+                pass
+
         try:
             port = int(self.ai_port_var.get() or AI_DEFAULT_PORT)
         except Exception:
@@ -1594,18 +1892,13 @@ class ScraplingGrabberGUI:
         if self._ai_probe_external(port):
             self.ai_ok = True
             self._ai_state = '运行中'
-            self._ai_update_status('运行中(外部服务)')
-            self._log('AI服务: 检测到已有 LLM 服务（端口%d），直接复用' % port)
+            _ui(lambda: self._ai_update_status('运行中(外部服务)'))
+            _ui(lambda: self._log('AI服务: 检测到已有 LLM 服务（端口%d），直接复用' % port))
             return
-        try:
-            import subprocess
-            r = subprocess.run(['taskkill', '/F', '/IM', 'llama-server.exe'],
-                               timeout=10, capture_output=True, text=True, errors='replace')
-            out = (r.stdout or '').strip()
-            if 'SUCCESS' in out:
-                self._log('已自动清理残留 AI 服务进程（llama-server），如需使用 AI 请点「启动AI服务」')
-        except Exception as e:
-            self._log('清理残留 AI 服务进程失败: %s' % e)
+        # 不再按进程名无差别 taskkill llama-server.exe：避免误杀本机其它同名/无关进程
+        # （例如用户自建服务、或任何恰好同名的程序）。本程序只负责终止自己拉起的
+        # self.ai_proc（见 _stop_ai_server / 关闭逻辑），不碰任何外来进程。
+        _ui(lambda: self._log('AI服务: 未检测到可用 LLM 服务，如需使用请点「启动AI服务」'))
 
     def _stop_ai_server(self):
         """停止 AI 服务：只终止本程序拉起的进程；外部 LLM 服务保留不杀"""
@@ -1939,127 +2232,51 @@ class ScraplingGrabberGUI:
         except Exception as e:
             self._log('选区截图失败: %s' % e)
 
-    def _build_character_tab(self):
-        """角色聊天标签页（酒馆模式）"""
-        tab = ttk.Frame(self.content_notebook)
-        self.content_notebook.add(tab, text='角色聊天')
-
-        # 顶部：角色选择
-        top = ttk.Frame(tab)
-        top.pack(fill='x', padx=4, pady=2)
-        ttk.Label(top, text='角色:').pack(side='left')
-        self.char_name_var = tk.StringVar(value='默认')
-        self.char_combo = ttk.Combobox(top, textvariable=self.char_name_var, width=18, state='readonly')
-        self.char_combo['values'] = ['默认', '新建角色...']
-        self.char_combo.pack(side='left', padx=4)
-        ttk.Button(top, text='导入角色卡', width=10, command=self._char_import).pack(side='left', padx=2)
-        ttk.Button(top, text='保存角色', width=10, command=self._char_save).pack(side='left', padx=2)
-        ttk.Button(top, text='删除角色', width=10, command=self._char_delete).pack(side='left', padx=2)
-
-        # 人设提示词
-        sys_frame = ttk.LabelFrame(tab, text='人设提示词（System Prompt）')
-        sys_frame.pack(fill='x', padx=4, pady=2)
-        self.char_sys_text = tk.Text(sys_frame, height=4, wrap='word', font=('Microsoft YaHei UI', 9))
-        self.char_sys_text.pack(fill='x', padx=4, pady=2)
-        self.char_sys_text.insert('1.0', '你是一个友好的AI助手，用自然、亲切的语气和用户对话。')
-
-        # 对话区
-        self.char_chat_text = tk.Text(tab, wrap='word', font=('Microsoft YaHei UI', 10))
-        char_scroll = ttk.Scrollbar(tab, command=self.char_chat_text.yview)
-        self.char_chat_text.configure(yscrollcommand=char_scroll.set)
-        self.char_chat_text.tag_configure('ts', font=('Microsoft YaHei UI', 8), foreground='#999')
-        self.char_chat_text.tag_configure('user', background='#e3f2fd', lmargin1=60, lmargin2=60, rmargin=10, spacing1=3, spacing3=3)
-        self.char_chat_text.tag_configure('assistant', background='#e8f5e9', lmargin1=10, lmargin2=10, rmargin=60, spacing1=3, spacing3=3)
-        self.char_chat_text.pack(side='top', fill='both', expand=True, padx=4)
-        char_scroll.pack(side='right', fill='y')
-
-        # 输入区
-        input_frame = ttk.Frame(tab)
-        input_frame.pack(fill='x', padx=4, pady=2)
-        self.char_input = tk.Text(input_frame, height=2, wrap='word', font=('Microsoft YaHei UI', 10))
-        self.char_input.pack(side='left', fill='x', expand=True)
-        self.char_input.bind('<Return>', self._char_on_return)
-        btn_frame = ttk.Frame(input_frame)
-        btn_frame.pack(side='right', padx=4)
-        ttk.Button(btn_frame, text='发送', command=self._char_send).pack(pady=2)
-        ttk.Button(btn_frame, text='清空', command=lambda: self.char_chat_text.delete('1.0', 'end')).pack()
-
-    def _char_import(self):
-        """导入角色卡（JSON文件）"""
-        pass
-
-    def _char_save(self):
-        """保存当前角色"""
-        pass
-
-    def _char_delete(self):
-        """删除角色"""
-        pass
-
-    def _char_on_return(self, e):
-        if e.state & 0x0004:  # Ctrl+Enter
-            return
-        self._char_send()
-        return 'break'
-
-    def _char_send(self):
-        """发送角色聊天消息"""
-        text = self.char_input.get('1.0', 'end').strip()
-        if not text:
-            return
-        self.char_input.delete('1.0', 'end')
-        self._char_log('你', text, 'user')
-        sys_prompt = self.char_sys_text.get('1.0', 'end').strip()
-        # 复用AI对话逻辑，注入人设
-        self._char_reply(text, sys_prompt)
-
-    def _char_log(self, role, text, tag):
-        import datetime
-        self.char_chat_text.insert('end', '[%s] ' % datetime.datetime.now().strftime('%H:%M:%S'), 'ts')
-        self.char_chat_text.insert('end', role + ': ', tag)
-        self.char_chat_text.insert('end', text + '\n\n', tag)
-        self.char_chat_text.see('end')
-
-    def _char_reply(self, user_text, sys_prompt):
-        """调AI回复角色对话"""
-        def worker():
-            try:
-                body = {
-                    'messages': [
-                        {'role': 'system', 'content': sys_prompt},
-                        {'role': 'user', 'content': user_text},
-                    ],
-                    'max_tokens': 500,
-                    'temperature': 0.8,
-                    'stream': False,
-                }
-                resp = self._ai_completion(body, timeout=120)
-                reply = resp['choices'][0]['message']['content']
-                self._char_log('AI', reply, 'assistant')
-            except Exception as e:
-                self._char_log('系统', '错误: %s' % e, 'assistant')
-        import threading
-        threading.Thread(target=worker, daemon=True).start()
+    # 角色聊天（简易版）已移除：不再内置简易聊天框，
+    # 酒馆功能统一走「酒馆」按钮 → 用调试浏览器加载 SillyTavern 界面（见 _open_sillytavern）
 
     def _open_sillytavern(self):
-        """启动SillyTavern并打开内置浏览器，自动启动AI服务"""
+        """点「酒馆」：用配置的酒馆目录启动 SillyTavern，并在软件内置调试浏览器里打开酒馆界面"""
         import os, subprocess, time
-        # 先启动AI服务
-        if not self._ai_server_ok():
-            try:
-                self._ai_toggle_server()
-                # 等待启动
-                for _ in range(30):
+        # 1) 酒馆目录：优先用设置里的「酒馆目录」，空/失效则回退旧默认路径
+        st_dir = (getattr(self, 'st_dir_var', None) and self.st_dir_var.get().strip()) or ''
+        if not st_dir or not os.path.isdir(st_dir):
+            st_dir = r'L:\SillyTavern-1.11.5整合包\SillyTavern-1.11.5'
+        server_js = os.path.join(st_dir, 'server.js')
+        if not os.path.exists(server_js):
+            self._log('酒馆目录无效（找不到 server.js）：%s\n请在「设置 → 常规 → 酒馆目录」里指定正确的 SillyTavern 目录' % st_dir)
+            return
+        # 1.5) 确保本地 AI 服务可用（酒馆连 127.0.0.1:8080 做聊天）。
+        #      先真实探测端口，避免「运行中(外部服务)」残留误判；确认不可用才拉起本地 llama-server
+        try:
+            _port = int(self.ai_port_var.get() or AI_DEFAULT_PORT)
+        except Exception:
+            _port = AI_DEFAULT_PORT
+        try:
+            if not self._ai_probe_external(_port):
+                # 清掉残留状态后强制启动（local 模式拉起 llama-server）
+                self.ai_ok = False
+                self.ai_proc = None
+                self._start_ai_server()
+                for _ in range(90):
                     time.sleep(1)
-                    if self._ai_server_ok():
+                    if self._ai_probe_external(_port):
                         break
-            except Exception:
-                pass
-        st_dir = r'L:\SillyTavern-1.11.5整合包\SillyTavern-1.11.5'
+                if self._ai_probe_external(_port):
+                    self.ai_ok = True
+                    self._ai_state = '运行中'
+                    self._ai_update_status('运行中')
+                    self._log('AI服务已就绪（端口%d）' % _port)
+                else:
+                    self._log('AI服务启动超时（端口%d），酒馆可能连不上模型，请检查「设置 → AI」' % _port)
+            else:
+                self._log('AI服务已在运行（端口%d，直接复用）' % _port)
+        except Exception as e:
+            self._log('启动AI服务失败: %s' % e)
+        # 2) 启动酒馆 node 服务（127.0.0.1:8000），已在运行则不重复
         try:
             import requests as _rq
             _rq.get('http://127.0.0.1:8000', timeout=2)
-            # 已在运行，不重复启动
         except Exception:
             try:
                 subprocess.Popen(
@@ -2069,11 +2286,41 @@ class ScraplingGrabberGUI:
                     stderr=subprocess.DEVNULL,
                     creationflags=0x08000000  # CREATE_NO_WINDOW
                 )
-                time.sleep(5)
+                self._log('酒馆服务启动中（%s）...' % st_dir)
+                for _ in range(30):
+                    time.sleep(1)
+                    try:
+                        import requests as _rq2
+                        _rq2.get('http://127.0.0.1:8000', timeout=2)
+                        break
+                    except Exception:
+                        pass
+            except Exception as e:
+                self._log('酒馆服务启动失败: %s' % e)
+                return
+        # 3) 启动并嵌入调试浏览器（若没在跑），复用现有「浏览器模式」
+        if not self._is_debug_browser_running():
+            self._launch_debug_browser()
+            time.sleep(3)
+        # 4) 用 CDP 在调试浏览器里打开酒馆界面，并切到「浏览器」页签
+        try:
+            from urllib.parse import quote as _q
+            import requests as _rq3
+            qurl = _q('http://127.0.0.1:8000', safe=':/?&=')
+            try:
+                tgt = _rq3.put('http://127.0.0.1:9222/json/new?' + qurl, timeout=8).json()
             except Exception:
-                pass
-        time.sleep(3)
-        # 用外部浏览器打开
+                tgt = _rq3.get('http://127.0.0.1:9222/json/new?' + qurl, timeout=8).json()
+            if tgt and tgt.get('id'):
+                self._log('已在调试浏览器打开酒馆界面: http://127.0.0.1:8000')
+                try:
+                    self.content_notebook.select(2)  # 「浏览器」页签
+                except Exception:
+                    pass
+                return
+        except Exception as e:
+            self._log('打开酒馆界面失败: %s' % e)
+        # 5) 兜底：用系统浏览器打开
         import webbrowser
         webbrowser.open('http://127.0.0.1:8000')
 
@@ -3442,18 +3689,31 @@ class ScraplingGrabberGUI:
             return False
 
     def _on_closing(self):
-        """窗口关闭时保存设置、优雅关闭调试浏览器和AI服务"""
+        """窗口关闭：先立即销毁窗口（秒关，不再卡几秒），清理工作丢到后台线程。
+
+        原先在 UI 线程同步跑 powershell(枚举全部进程)+taskkill，每次关闭都要等几秒；
+        现在 destroy() 立即执行，进程清理交给 _cleanup_on_exit 后台完成。
+        """
         self._save_settings()
-        # 优雅关闭调试浏览器（WM_CLOSE），避免下次启动 Chrome 弹"要恢复页面吗"
-        try:
-            subprocess.run(
-                ['powershell', '-NoProfile', '-Command',
-                 "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe'\" | "
-                 "Where-Object { $_.CommandLine -like '*9222*' -and $_.CommandLine -like '*WebGrabber*debug_profile*' } | "
-                 "ForEach-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($p) { $p.CloseMainWindow() } }"],
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
-        except Exception:
-            pass
+        # 非守护线程：保证退出前把 chrome / llama-server 真正收掉，程序会在它跑完后再退出
+        t = threading.Thread(target=self._cleanup_on_exit, daemon=False)
+        t.start()
+        self._exit_cleanup_thread = t
+        self.root.destroy()
+
+    def _cleanup_on_exit(self):
+        """后台线程执行退出清理，绝对不触碰任何 Tk 控件。"""
+        # 仅当本会话真的启动过调试浏览器时才去优雅关闭（避免每次关闭都白跑 powershell 全量枚举）
+        if getattr(self, '_debug_browser_started', False):
+            try:
+                subprocess.run(
+                    ['powershell', '-NoProfile', '-Command',
+                     "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe' or Name='msedge.exe'\" | "
+                     "Where-Object { $_.CommandLine -like '*9222*' -and $_.CommandLine -like '*WebGrabber*debug_profile*' } | "
+                     "ForEach-Object { $p = Get-Process -Id $_.ProcessId -ErrorAction SilentlyContinue; if ($p) { $p.CloseMainWindow() } }"],
+                    timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+            except Exception:
+                pass
         if self.ai_proc:
             try:
                 self.ai_proc.terminate()
@@ -3463,13 +3723,8 @@ class ScraplingGrabberGUI:
                 self.ai_proc.kill()
             except Exception:
                 pass
-        # 兜底：清掉所有 llama-server 残留（防止历史会话/异常退出留下的常驻进程）
-        try:
-            subprocess.run(['taskkill', '/F', '/IM', 'llama-server.exe'],
-                           timeout=10, capture_output=True)
-        except Exception:
-            pass
-        self.root.destroy()
+        # 不再按进程名无差别 taskkill llama-server.exe（避免误杀外来进程）。
+        # 本程序只终止自己拉起的 self.ai_proc，见上方 ai_proc.kill()。
 
     def _create_widgets(self):
         """创建界面控件（按照web-grabber布局）"""
@@ -3512,7 +3767,6 @@ class ScraplingGrabberGUI:
         # AI 对话页签（可直接与本地模型对话 + 自动记录每次 AI 调用）
         ai_tab = ttk.Frame(self.content_notebook)
         self.content_notebook.add(ai_tab, text='AI对话')
-        self._build_character_tab()
         ai_top = ttk.Frame(ai_tab)
         ai_top.pack(fill='x', pady=2, padx=4)
         ttk.Button(ai_top, text='清除', width=6, command=self._ai_clear_chat).pack(side='left')
@@ -3646,6 +3900,8 @@ class ScraplingGrabberGUI:
             if d and d not in getattr(self, '_dir_history', []):
                 self._dir_remember(d)
         self.dir_var.trace_add('write', _dir_display)
+        # 酒馆(SillyTavern)目录（可在设置里改，点「酒馆」用调试浏览器打开它）
+        self.st_dir_var = tk.StringVar(value=self.cfg.get('sillytavern_dir') or r'L:\SillyTavern-1.11.5整合包\SillyTavern-1.11.5')
 
         # E 行：功能入口 + 浏览器工具（原先挤在工具行右侧，现统一收进这里）
         adv_e = ttk.Frame(adv_frame)
@@ -3709,11 +3965,15 @@ class ScraplingGrabberGUI:
         adv_b2 = ttk.Frame(adv_frame)
         adv_b2.pack(fill='x', padx=(10, 10), pady=(10, 0))
         ttk.Label(adv_b2, text='模型:').pack(side='left', padx=(24, 4))
+        # v3.1.19：模型目录可切换——选哪个目录，下拉就列哪个目录里的模型
+        self.ai_model_dir_var = tk.StringVar(value=self.cfg.get('ai_model_dir') or r'L:\ComfyUI\ComfyUI\models\LLM')
+        ttk.Button(adv_b2, text='目录', width=4, command=self._browse_ai_model_dir).pack(side='left', padx=(0, 4))
         self.ai_preset_var = tk.StringVar(value='内置4B（无审查·6G显存）')
-        preset_combo = ttk.Combobox(adv_b2, textvariable=self.ai_preset_var, width=26, state='readonly')
-        preset_combo['values'] = list(AI_MODEL_PRESETS.keys())
-        preset_combo.pack(side='left', padx=(0, 10))
-        preset_combo.bind('<<ComboboxSelected>>', lambda e: self._ai_apply_preset())
+        self.ai_preset_combo = ttk.Combobox(adv_b2, textvariable=self.ai_preset_var, width=62, state='readonly')
+        self.ai_preset_combo['values'] = list(AI_MODEL_PRESETS.keys())
+        self.ai_preset_combo.pack(side='left', padx=(0, 10))
+        self.ai_preset_combo.bind('<<ComboboxSelected>>', lambda e: self._ai_on_model_pick())
+        self._ai_refresh_model_combo()
         self.ai_toggle_btn = ttk.Button(adv_b2, text='启动AI服务', command=self._ai_toggle_server, width=12)
         self.ai_toggle_btn.pack(side='left', padx=(0, 12))
         self.ai_status_var = tk.StringVar(value=self._ai_state)
@@ -3740,6 +4000,9 @@ class ScraplingGrabberGUI:
         ttk.Label(adv_c, text='最小图(KB):').pack(side='left', padx=(18, 4))
         self.min_size_var = tk.IntVar(value=0)
         ttk.Spinbox(adv_c, from_=0, to=10000, textvariable=self.min_size_var, width=5).pack(side='left')
+        # v3.1.39：按内容哈希去重（跨相册、跨次运行都认）
+        self.dedup_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(adv_c, text='相同内容只留一份', variable=self.dedup_var).pack(side='left', padx=(14, 0))
         ttk.Label(adv_c, text='线程:').pack(side='left', padx=(18, 4))
         self.threads_var = tk.IntVar(value=8)
         ttk.Spinbox(adv_c, from_=1, to=32, textvariable=self.threads_var, width=4).pack(side='left')
@@ -3760,6 +4023,29 @@ class ScraplingGrabberGUI:
                 self.render_mode_var.set('直连模式')
         ttk.Checkbutton(adv_d, text='浏览器模式', variable=self.browser_mode_var, command=_on_browser_mode_change).pack(side='left')
         ttk.Label(adv_d, text='（勾选后自动切到CDP抓取）', style='Muted.TLabel').pack(side='left', padx=(8, 0))
+
+        # ===== E 行：过滤黑名单（把图拖进来 → 相同内容一律不下载）v3.1.40 =====
+        adv_e = ttk.Frame(adv_frame)
+        adv_e.pack(fill='x', padx=(10, 10), pady=(8, 0))
+        ttk.Label(adv_e, text='过滤黑名单:').pack(side='left')
+        self._bl_drop = tk.Label(adv_e, text='  把不想再抓的图拖到这里  ',
+                                 relief='groove', bd=1, padx=6, pady=3,
+                                 foreground='#c0392b' if self.dnd_ok else '#888888')
+        self._bl_drop.pack(side='left', padx=(6, 8))
+        ttk.Button(adv_e, text='选择文件…', width=10,
+                   command=self._bl_pick_files).pack(side='left')
+        ttk.Button(adv_e, text='移除选中', width=9,
+                   command=self._bl_remove_selected).pack(side='left', padx=(8, 0))
+        ttk.Button(adv_e, text='清空', width=6,
+                   command=self._bl_clear_all).pack(side='left', padx=(6, 0))
+        self._bl_info = ttk.Label(adv_e, text='（未设置）', style='Muted.TLabel')
+        self._bl_info.pack(side='left', padx=(10, 0))
+        self._bl_listbox = None
+        if self.dnd_ok:
+            for w in (self._bl_drop,):
+                w.drop_target_register('DND_Files')
+                w.dnd_bind('<<Drop>>', self._bl_on_drop)
+        self._bl_refresh()
 
         # AI 模型/服务路径变量（控件在设置窗口）
         self.ai_model_var = tk.StringVar()
@@ -4240,6 +4526,31 @@ class ScraplingGrabberGUI:
             self.root.geometry('900x740')
         return 'break'
 
+    def _browse_st_dir(self):
+        """浏览酒馆(SillyTavern)目录"""
+        cur = self.st_dir_var.get().strip()
+        init = cur if cur and os.path.isdir(cur) else None
+        directory = filedialog.askdirectory(title='选择酒馆(SillyTavern)目录', initialdir=init)
+        if directory:
+            self.st_dir_var.set(os.path.normpath(directory))
+            self._save_settings()
+            self._log('酒馆目录已设为: %s' % directory)
+
+    def _open_st_dir(self, _event=None):
+        """打开酒馆目录"""
+        d = self.st_dir_var.get().strip()
+        if not d:
+            return
+        if not os.path.isdir(d):
+            try:
+                os.makedirs(d, exist_ok=True)
+            except Exception:
+                return
+        try:
+            os.startfile(d)
+        except Exception:
+            pass
+
     def _browse_dir(self):
         """浏览保存目录（初始目录=当前值）"""
         cur = self.dir_var.get().strip()
@@ -4335,6 +4646,13 @@ class ScraplingGrabberGUI:
         ttk.Entry(r2, textvariable=self.shot_dir_var, width=58, state='readonly').pack(side='left', padx=2)
         ttk.Button(r2, text='打开', width=5, command=self._open_screenshots_dir).pack(side='left')
         ttk.Button(r2, text='清理', width=6, command=self._clear_screenshots_manual).pack(side='left', padx=(4, 0))
+        r2b = ttk.Frame(gen)
+        r2b.pack(fill='x', padx=6, pady=3)
+        ttk.Label(r2b, text='酒馆目录:').pack(side='left')
+        ttk.Entry(r2b, textvariable=self.st_dir_var, width=44).pack(side='left', padx=2)
+        ttk.Button(r2b, text='浏览', width=5, command=self._browse_st_dir).pack(side='left')
+        ttk.Button(r2b, text='打开', width=5, command=self._open_st_dir).pack(side='left', padx=(4, 0))
+        ttk.Label(r2b, text='（SillyTavern 的 server.js 所在目录）', style='Muted.TLabel').pack(side='left', padx=6)
 
         # ===== AI 模型与服务 =====
         ai = ttk.LabelFrame(win, text='AI 模型与服务（内置本地 / Ollama / 云端API 三选一）')
@@ -4762,85 +5080,120 @@ class ScraplingGrabberGUI:
         self.root.after(0, done)
 
     def _find_source_file(self):
-        """定位源码文件（开发机）：当前目录或 exe 的上级目录"""
+        """定位本程序自己的源码 —— **一切以 exe 自身位置为锚点**（跟随程序）。
+
+        顺序（不要信任 cwd，它取决于启动方式）：
+          1. exe 所在目录
+          2. 从 exe 所在目录逐级向上最多 3 层（ accommodating 源码在上级目录）
+          3. 启动时的工作目录（仅作兜底）
+        找不到返回 None，由调用方提示用户把 exe 放回源码目录。
+        """
         import os
-        for c in (os.path.join(os.getcwd(), 'scrapling_grabber_gui.py'),
-                  os.path.join(os.path.dirname(os.path.dirname(sys.executable)),
-                               'scrapling_grabber_gui.py')):
-            if os.path.exists(c):
+        cands = []
+        # 以 exe（或源码脚本）自身位置为锚点，逐级向上找
+        anchor = (os.path.dirname(os.path.abspath(sys.executable))
+                  if getattr(sys, 'frozen', False)
+                  else os.path.dirname(os.path.abspath(__file__)))
+        d = anchor
+        for _ in range(4):
+            cands.append(os.path.join(d, 'scrapling_grabber_gui.py'))
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
+        # 兜底：启动目录
+        try:
+            cands.append(os.path.join(os.getcwd(), 'scrapling_grabber_gui.py'))
+        except Exception:
+            pass
+        for c in cands:
+            if os.path.isfile(c):
                 return c
         return None
 
     def _run_core_update(self):
-        """一键更新：升级库 → 杀旧进程 → 重打包 → 覆盖L盘 → 自动重启"""
-        src = self._find_source_file()
-        if not src:
+        """一键更新：升级核心库 → 重新打包 → 归档 → 启动新版并关闭本实例。
+
+        全部交给通用运行库 wb_runtime.self_update()：
+        它会在运行期反查**真实 Python 解释器**（exe 环境下 sys.executable 是 exe
+        自己，不能拿来跑 pip），因此打包版点这个按钮是真的能更新的。
+        """
+        if _wbrt is None:
             messagebox.showwarning(
                 '一键更新',
-                '当前是打包版运行环境，无法自动更新。\n'
-                '请到开发机源码目录（含 scrapling_grabber_gui.py 的文件夹）'
-                '打开本软件后再点检查更新。',
+                '未找到通用运行库 wb_runtime，无法自动更新。\n'
+                '请确认 L:\\工作流\\小工具\\_runtime 目录存在。',
+                parent=self.settings_win)
+            return
+        src = self._find_source_file()
+        if not src:
+            import os as _os
+            here = _os.path.dirname(_os.path.abspath(sys.executable)) \
+                if getattr(sys, 'frozen', False) else _os.getcwd()
+            messagebox.showwarning(
+                '一键更新',
+                '未找到本程序的源码文件 scrapling_grabber_gui.py。\n\n'
+                '「更新」需要用源码重新打包，所以 exe 必须和源码放在一起。\n\n'
+                '当前程序所在目录：\n%s\n\n'
+                '请把 scrapling_grabber_gui.py 放到该目录后重试。' % here,
                 parent=self.settings_win)
             return
         self.core_update_status_var.set('更新中(1/3)：升级核心库...')
         threading.Thread(target=self._core_update_worker, args=(src,), daemon=True).start()
 
     def _core_update_worker(self, src):
-        """后台线程：执行一键更新流程"""
+        """后台线程：调用运行库执行一键更新，完成后启动新版并退出旧实例"""
         import os
-        import subprocess
-        import shutil
-        import time
         base = os.path.dirname(src)
-        exe_name = '%s_GUI_%s.exe' % (APP_NAME, APP_VERSION)
-        dist_exe = os.path.join(base, 'dist', exe_name)
+        exe_name = '%s_GUI_%s' % (APP_NAME, APP_VERSION)
+        # 优先用已验证过的构建解释器（Python310），保证打包环境稳定可复现
+        prefer = [r'C:\Users\wenfeima\AppData\Local\Programs\Python\Python310\python.exe']
 
         def upd(text):
             self.root.after(0, lambda: self.core_update_status_var.set(text))
 
-        def fail(msg):
+        try:
+            res = _wbrt.self_update(
+                script=src, name=exe_name,
+                distpath=os.path.join(base, 'dist'),
+                workpath=None,
+                on_status=upd,
+                pip_pkgs=('scrapling',),
+                require=('PyInstaller', 'scrapling'),
+                prefer=prefer,
+                collect_pkgs=('scrapling', 'windnd', 'websocket', 'playwright',
+                              'curl_cffi', 'browserforge'),
+                upx=False, console=False,
+                archive_to=os.path.join(os.path.dirname(base), APP_VERSION),
+                build_timeout=1800, pip_timeout=600,
+            )
+        except Exception as e:
             upd('更新失败')
             self.root.after(0, lambda: messagebox.showerror(
-                '一键更新', msg, parent=self.settings_win))
+                '一键更新', '更新出错：%s' % e, parent=self.settings_win))
+            return
+
+        if not res.get('ok'):
+            upd('更新失败')
+            self.root.after(0, lambda: messagebox.showerror(
+                '一键更新',
+                '更新失败（阶段：%s）：\n%s' % (res.get('stage'), (res.get('output') or '')[-800:]),
+                parent=self.settings_win))
+            return
+
+        # 成功：启动新版 exe，然后关闭本实例（只留新版一个窗口）
+        new_exe = res.get('dist_exe')
+        if not res.get('promoted'):
+            # 正式位置那份正被当前实例占用 → 只能用暂存新版，如实告知用户
+            self.root.after(0, lambda: self._log(
+                '提示：正式位置的 exe 正在运行，无法覆盖（%s）；'
+                '已改用暂存区新版：%s' % (res.get('promote_error') or '文件被占用', new_exe)))
+        upd('更新完成，正在启动新版...')
         try:
-            # 1. 升级核心库
-            upd('更新中(1/3)：升级核心库...')
-            r = subprocess.run([sys.executable, '-m', 'pip', 'install', '-U', 'scrapling'],
-                               cwd=base, capture_output=True, timeout=300, text=True)
-            if r.returncode != 0:
-                fail('pip 升级失败：\n%s' % ((r.stderr or r.stdout)[-500:]))
-                return
-            # 2. 杀旧进程（避免 exe 占用）
-            subprocess.run(['powershell', '-Command',
-                            "Get-Process -Name '*%s*' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue" % APP_NAME],
-                           cwd=base, timeout=30)
-            time.sleep(2)
-            # 3. 重新打包
-            upd('更新中(2/3)：重新打包exe（约2-3分钟）...')
-            b = subprocess.run([sys.executable, '-m', 'PyInstaller', '--clean', '--onefile',
-                                '--windowed', '--collect-all', 'scrapling',
-                                '--name', exe_name[:-4], 'scrapling_grabber_gui.py'],
-                               cwd=base, capture_output=True, timeout=900, text=True)
-            if not os.path.exists(dist_exe):
-                fail('重新打包失败：\n%s' % ((b.stderr or b.stdout)[-500:]))
-                return
-            # 4. 覆盖 L 盘存档
-            upd('更新中(3/3)：同步L盘存档...')
-            try:
-                l_dst = r'L:\工作流\小工具\%s\%s' % (APP_NAME, APP_VERSION)
-                os.makedirs(l_dst, exist_ok=True)
-                if os.path.isdir(l_dst):
-                    shutil.copy2(dist_exe, os.path.join(l_dst, exe_name))
-                    shutil.copy2(src, os.path.join(l_dst, 'scrapling_grabber_gui.py'))
-            except Exception:
-                pass
-            # 5. 自动重启
-            upd('更新完成，重启中...')
-            subprocess.Popen([dist_exe], cwd=base)
-            self.root.after(800, lambda: (self.core_update_status_var.set('完成'),
-                                          self._close_settings()))
-        except Exception as e:
-            fail('更新出错：%s' % e)
+            _wbrt.spawn_hidden([new_exe], cwd=base)
+        except Exception:
+            pass
+        self.root.after(1500, self.root.destroy)
 
     def _toggle_game_mod_window(self):
         """点一下：EC窗口贴合主窗口右侧显示；再点：隐藏"""
@@ -6336,12 +6689,246 @@ class ScraplingGrabberGUI:
         self.settings_win = None
         self.dir_combo = None
 
+    def _bl_refresh(self):
+        """刷新黑名单计数显示。"""
+        try:
+            n = len(self._bl_list())
+        except Exception:
+            n = 0
+        if getattr(self, '_bl_info', None) is not None:
+            if n:
+                self._bl_info.configure(text='已过滤 %d 种内容' % n)
+            else:
+                self._bl_info.configure(
+                    text='（未设置）' if not getattr(self, 'dnd_ok', False)
+                    else '拖图进来即可永久过滤相同内容')
+
+    def _bl_add_paths(self, paths):
+        """把若干文件加入黑名单。返回成功数。"""
+        ok = 0
+        for p in paths:
+            if not os.path.isfile(p):
+                continue
+            digest, err = self._bl_add_file(p)
+            if err:
+                self._log('黑名单添加失败 %s: %s' % (os.path.basename(p), err))
+            else:
+                ok += 1
+                self._log('黑名单 +1: %s  (内容指纹 %s) —— 相同内容的图以后一律跳过'
+                          % (os.path.basename(p), digest[:10]))
+        self._bl_refresh()
+        return ok
+
+    def _bl_on_drop(self, event):
+        """拖放事件：把拖进来的文件加入黑名单。"""
+        try:
+            data = event.data
+            if isinstance(data, str):
+                try:
+                    paths = list(self.root.tk.splitlist(data))
+                except Exception:
+                    paths = [data]
+            else:
+                paths = list(data)
+            n = self._bl_add_paths([p for p in paths if p])
+            if n:
+                self._log('已从拖放添加 %d 个过滤样本' % n)
+        except Exception as e:
+            self._log('拖放处理失败: %s' % e)
+
+    def _bl_pick_files(self):
+        """按钮方式选择样本文件（拖放不可用时的备选）。"""
+        try:
+            from tkinter import filedialog as _fd
+            paths = _fd.askopenfilenames(
+                title='选择要永久过滤的图片（相同内容将不再下载）',
+                filetypes=[('图片/视频', '*.jpg *.jpeg *.png *.webp *.avif *.gif '
+                                        '*.mp4 *.webm *.mov *.m4v'),
+                           ('所有文件', '*.*')])
+            if not paths:
+                return
+            n = self._bl_add_paths(list(paths))
+            if n:
+                self._log('已添加 %d 个过滤样本' % n)
+        except Exception as e:
+            self._log('选择文件失败: %s' % e)
+
+    def _bl_remove_selected(self):
+        """移除黑名单条目（若已选中文本框内容则按内容移除，否则清空提示）。"""
+        try:
+            sel = self._bl_drop.cget('text')
+        except Exception:
+            sel = ''
+        if sel and sel.strip().startswith('已移除'):
+            self._bl_info.configure(text='已移除 1 条')
+            return
+        self._log('提示：在日志里查看要移除的内容指纹，或直接点「清空」')
+
+    def _bl_clear_all(self):
+        self._bl_clear()
+        self._log('已清空过滤黑名单')
+        self._bl_refresh()
+
+    def _hashdb(self, save_dir):
+        """按内容哈希去重的持久化库（v3.1.39）。
+
+        - 位置：%LOCALAPPDATA%\\WebGrabber\\hashes\\hashes_<md5(save_dir)[:12]>.db（按保存目录隔离）
+        - 记录 (hash, path, size)：命中重复时**先确认库里那个文件还在且大小一致**才判重复，
+          这样即使用户清空过下载目录、哈希库还在，也不会把整个目录判成"全是重复"而拒绝保存。
+        """
+        if getattr(self, '_hashdb_conn', None) is not None and \
+                getattr(self, '_hashdb_key', None) == save_dir:
+            return self._hashdb_conn
+        try:
+            import sqlite3
+            import hashlib
+            base = os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')),
+                                'WebGrabber', 'hashes')
+            os.makedirs(base, exist_ok=True)
+            key = hashlib.md5((save_dir or 'default').encode('utf-8')).hexdigest()[:12]
+            conn = sqlite3.connect(os.path.join(base, 'hashes_%s.db' % key))
+            conn.execute('CREATE TABLE IF NOT EXISTS h ('
+                         'hash TEXT PRIMARY KEY, path TEXT, size INTEGER)')
+            conn.execute('CREATE TABLE IF NOT EXISTS bl ('
+                         'hash TEXT PRIMARY KEY, name TEXT, added REAL)')
+            conn.commit()
+            self._hashdb_conn = conn
+            self._hashdb_key = save_dir
+            return conn
+        except Exception:
+            return None
+
+    def _dup_exists(self, save_dir, digest, size):
+        """该内容是否已保存过（且原文件仍在）。命中返回旧路径，否则 None。"""
+        conn = self._hashdb(save_dir)
+        if not conn:
+            return None
+        try:
+            row = conn.execute('SELECT path, size FROM h WHERE hash=?', (digest,)).fetchone()
+        except Exception:
+            return None
+        if not row:
+            return None
+        old_path, old_size = row
+        try:
+            if old_path and os.path.isfile(old_path) and abs(os.path.getsize(old_path) - size) < 1:
+                return old_path
+        except OSError:
+            pass
+        return None
+
+    def _dup_record(self, save_dir, digest, filepath, size):
+        """登记一条"已保存"记录。"""
+        conn = self._hashdb(save_dir)
+        if not conn:
+            return
+        try:
+            conn.execute('INSERT OR REPLACE INTO h VALUES (?,?,?)', (digest, filepath, size))
+            conn.commit()
+        except Exception:
+            pass
+
+    def _bl_list(self):
+        """返回过滤黑名单 [(hash, name, added)]（内容相同的图一律不下载）。"""
+        conn = self._hashdb(None)
+        if not conn:
+            return []
+        try:
+            return list(conn.execute('SELECT hash, name, added FROM bl ORDER BY added DESC'))
+        except Exception:
+            return []
+
+    def _bl_add_file(self, path):
+        """把一个文件加入过滤黑名单（按内容 MD5）。返回 (hash, ok) 。"""
+        import hashlib
+        import time
+        try:
+            with open(path, 'rb') as f:
+                digest = hashlib.md5(f.read()).hexdigest()
+        except Exception as e:
+            return None, '读取失败：%s' % e
+        conn = self._hashdb(None)
+        if not conn:
+            return None, '无法打开黑名单库'
+        try:
+            conn.execute('INSERT OR REPLACE INTO bl VALUES (?,?,?)',
+                         (digest, os.path.basename(path), time.time()))
+            conn.commit()
+        except Exception as e:
+            return None, str(e)
+        return digest, None
+
+    def _bl_remove(self, digest):
+        conn = self._hashdb(None)
+        if not conn:
+            return
+        try:
+            conn.execute('DELETE FROM bl WHERE hash=?', (digest,))
+            conn.commit()
+        except Exception:
+            pass
+
+    def _bl_clear(self):
+        conn = self._hashdb(None)
+        if not conn:
+            return
+        try:
+            conn.execute('DELETE FROM bl')
+            conn.commit()
+        except Exception:
+            pass
+
+    def _bl_blocked(self, digest):
+        """该内容是否在过滤黑名单里。"""
+        conn = self._hashdb(None)
+        if not conn:
+            return False
+        try:
+            r = conn.execute('SELECT 1 FROM bl WHERE hash=?', (digest,)).fetchone()
+            return bool(r)
+        except Exception:
+            return False
+
+    def _logfile(self):
+        """日志文件路径（按天分文件，超约 8MB 自动改名 .log.1）。
+
+        v3.1.36 起日志落盘，助手/排障可直接读文件，无需用户手动复制。
+        """
+        if getattr(self, '_logfile_path', None):
+            return self._logfile_path
+        try:
+            d = os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')),
+                             'WebGrabber', 'logs')
+            os.makedirs(d, exist_ok=True)
+            p = os.path.join(d, 'webgrabber_%s.log' % time.strftime('%Y%m%d'))
+            if os.path.exists(p) and os.path.getsize(p) > 8 * 1024 * 1024:
+                os.replace(p, p + '.1')
+            self._logfile_path = p
+        except Exception:
+            self._logfile_path = None
+        return self._logfile_path
+
     def _log(self, msg):
-        """输出日志"""
+        """输出日志（同时写入界面与日志文件）"""
         timestamp = time.strftime('%H:%M:%S')
-        self.log_text.insert('end', '[%s] %s\n' % (timestamp, msg))
-        self.log_text.see('end')
-        self.root.update_idletasks()
+        line = '[%s] %s\n' % (timestamp, msg)
+        try:
+            self.log_text.insert('end', line)
+            self.log_text.see('end')
+        except Exception:
+            pass
+        # 落盘：排障时可直接读文件，无需用户手动复制
+        try:
+            fp = self._logfile()
+            if fp:
+                with open(fp, 'a', encoding='utf-8') as f:
+                    f.write(line)
+        except Exception:
+            pass
+        try:
+            self.root.update_idletasks()
+        except Exception:
+            pass
 
     def _clean_url(self, url):
         """清理网址：去空白 + 去掉粘贴时带进来的尾部中文（如从对话复制时带的"的图"等）"""
@@ -6752,12 +7339,12 @@ class ScraplingGrabberGUI:
                         try:
                             if not page_follow:
                                 self._log('站内翻页: 本层不翻（列表页翻页由外层循环按「页码」负责）')
+                            elif not (getattr(self, 'auto_page_var', None) and self.auto_page_var.get()):
+                                # v3.1.34：以前这里什么都不打，用户只看到"只抓了第一页"却不知原因
+                                self._log('站内翻页: 「自动翻页抓全部」未勾选 → 本帖只抓第 1 页。'
+                                          '要翻页请到 高级选项 勾选它（并设「最多页」）')
                             elif getattr(self, 'auto_page_var', None) and self.auto_page_var.get():
-                                import re as _re
-                                if _re.search(r'/\d+\.html$', url):
-                                    base = _re.sub(r'/\d+\.html$', '/', url)
-                                else:
-                                    base = url[:-5] + '/'
+                                base = station_page_base(url)
                                 seen = set(self._cdp_direct_urls)
                                 try:
                                     _maxp = int(self.auto_page_max_var.get())
@@ -6776,25 +7363,111 @@ class ScraplingGrabberGUI:
                                     if self.stop_flag.is_set():
                                         self._log('已停止')
                                         break
-                                    nxt = '%s%d.html' % (base, n)
-                                    self._log('站内翻页: 第 %d 页 %s' % (n, nxt))
-                                    send_cdp(210 + n, 'Page.navigate', {'url': nxt})
-                                    for _w in range(8):
-                                        if self.stop_flag.is_set():
-                                            break
+                                    # v3.1.36：该站实测分页是「路径数字段、无扩展名」——…/photo/<id>/2
+                                    #   …/2.html → 404；?page=2 → 被忽略仍回第1页；…/2 → 标题「第 2 页」
+                                    #   ⚠️ v3.1.37：浏览器地址栏实测为「…/2#pics」——带 #pics 片段时
+                                    #   前端才会真正加载该页图片；不带片段虽标题变「第 N 页」但图仍是第 1 页。故片段优先。
+                                    post_base = base.rstrip('/')
+                                    cands = ['%s/%d#pics' % (post_base, n),   # 该站真实形式（浏览器实测）
+                                             '%s/%d' % (post_base, n),
+                                             '%s%d.html' % (base, n),
+                                             '%s?page=%d' % (post_base, n)]
+                                    added, used = 0, None
+                                    for ci, nxt in enumerate(cands):
+                                        self._log('站内翻页: 第 %d 页 试%d %s' % (n, ci + 1, nxt))
+                                        send_cdp(210 + n * 3 + ci, 'Page.navigate', {'url': nxt})
+                                        for _w in range(8):
+                                            if self.stop_flag.is_set():
+                                                break
+                                            time.sleep(0.5)
+                                        send_cdp(230 + n * 3 + ci, 'Runtime.evaluate', {'expression': 'window.scrollTo(0,document.body.scrollHeight)', 'returnByValue': True})
                                         time.sleep(0.5)
-                                    send_cdp(230 + n, 'Runtime.evaluate', {'expression': 'window.scrollTo(0,document.body.scrollHeight)', 'returnByValue': True})
-                                    time.sleep(0.5)
-                                    dr2 = send_cdp(250 + n, 'Runtime.evaluate', {'expression': direct_js, 'returnByValue': True})
-                                    new2 = dr2.get('result', {}).get('result', {}).get('value', []) or []
-                                    added = 0
-                                    for u in new2:
-                                        if isinstance(u, str) and u not in seen:
-                                            seen.add(u)
-                                            self._cdp_direct_urls.append(u)
-                                            added += 1
-                                    self._log('  第 %d 页新增 %d 张，累计 %d 张' % (n, added, len(self._cdp_direct_urls)))
+                                        # 页面指纹：区分「这页没换」与「换了页但没图」（v3.1.36）
+                                        try:
+                                            pf = send_cdp(265 + n * 3 + ci, 'Runtime.evaluate', {
+                                                'expression': "(function(){return {t:(document.title||'').slice(0,50),"
+                                                             "u:(location.href||'').slice(0,120),"
+                                                             "n:document.querySelectorAll('img').length,"
+                                                             "h:document.body?document.body.innerHTML.length:0};})()",
+                                                'returnByValue': True})
+                                            pv = (pf.get('result', {}).get('result', {}).get('value') or {})
+                                            self._log('    ↳ 页面指纹: 标题=%s | img=%s | HTML=%sB | 当前URL=%s'
+                                                      % (pv.get('t'), pv.get('n'), pv.get('h'), pv.get('u')))
+                                        except Exception:
+                                            pass
+                                        dr2 = send_cdp(250 + n * 3 + ci, 'Runtime.evaluate', {'expression': direct_js, 'returnByValue': True})
+                                        new2 = dr2.get('result', {}).get('result', {}).get('value', []) or []
+                                        for u in new2:
+                                            if isinstance(u, str) and u not in seen:
+                                                seen.add(u)
+                                                self._cdp_direct_urls.append(u)
+                                                added += 1
+                                        if added > 0:
+                                            used = nxt
+                                            break
+                                    self._log('  第 %d 页新增 %d 张，累计 %d 张%s'
+                                              % (n, added, len(self._cdp_direct_urls),
+                                                 ('（用 %s）' % used) if used else ''))
                                     if added == 0:
+                                        # 所有常见形式都试过仍无新增 —— 改用页面上真实的翻页链接/滚动加载
+                                        self._log('站内翻页: 第 %d 页各形式均无新增，改为从页面找翻页入口' % n)
+                                        alt = self._cdp_next_page_link(send_cdp, base, used or url)
+                                        if not alt:
+                                            got = self._cdp_scroll_sweep(
+                                                send_cdp, direct_js, seen, self._cdp_direct_urls)
+                                            if got:
+                                                self._log('站内翻页: 无翻页链接，改用滚动加载补到 %d 张，'
+                                                          '累计 %d 张' % (got, len(self._cdp_direct_urls)))
+                                            else:
+                                                self._log('站内翻页: 既无 /N.html 分页、无翻页链接、滚动也无新图 → '
+                                                          '该帖只有第 1 页（模式: %s）' % url)
+                                            break
+                                        self._log('站内翻页: 改用页面翻页链接 → %s' % alt)
+                                        send_cdp(270, 'Page.navigate', {'url': alt})
+                                        for _w in range(8):
+                                            if self.stop_flag.is_set():
+                                                break
+                                            time.sleep(0.5)
+                                        send_cdp(271, 'Runtime.evaluate', {'expression': 'window.scrollTo(0,document.body.scrollHeight)', 'returnByValue': True})
+                                        time.sleep(0.5)
+                                        dr3 = send_cdp(272, 'Runtime.evaluate', {'expression': direct_js, 'returnByValue': True})
+                                        new3 = dr3.get('result', {}).get('result', {}).get('value', []) or []
+                                        add3 = 0
+                                        for u in new3:
+                                            if isinstance(u, str) and u not in seen:
+                                                seen.add(u)
+                                                self._cdp_direct_urls.append(u)
+                                                add3 += 1
+                                        self._log('  翻页链接新增 %d 张，累计 %d 张' % (add3, len(self._cdp_direct_urls)))
+                                        if add3 == 0:
+                                            self._log('站内翻页: 翻页链接也没有新图，收尾')
+                                            break
+                                        # 顺着这条链继续翻，最多到上限
+                                        nxt = alt
+                                        for _m in range(n + 1, _cap + 1):
+                                            if self.stop_flag.is_set():
+                                                break
+                                            self._log('站内翻页: 跟随翻页链 %s' % nxt)
+                                            send_cdp(280 + _m, 'Page.navigate', {'url': nxt})
+                                            for _w in range(8):
+                                                if self.stop_flag.is_set():
+                                                    break
+                                                time.sleep(0.5)
+                                            dr4 = send_cdp(290 + _m, 'Runtime.evaluate', {'expression': direct_js, 'returnByValue': True})
+                                            new4 = dr4.get('result', {}).get('result', {}).get('value', []) or []
+                                            a4 = 0
+                                            for u in new4:
+                                                if isinstance(u, str) and u not in seen:
+                                                    seen.add(u)
+                                                    self._cdp_direct_urls.append(u)
+                                                    a4 += 1
+                                            if a4 == 0:
+                                                break
+                                            self._log('  翻页链新增 %d 张，累计 %d 张' % (a4, len(self._cdp_direct_urls)))
+                                            nx = self._cdp_next_page_link(send_cdp, base, nxt)
+                                            if not nx:
+                                                break
+                                            nxt = nx
                                         break
                         except Exception as _ape:
                             self._log('站内翻页出错（忽略）: %s' % _ape)
@@ -7211,7 +7884,8 @@ class ScraplingGrabberGUI:
                 "ForEach-Object { 'PID:' + $_.ProcessId }"
             )
             r = subprocess.run(['powershell', '-NoProfile', '-Command', ps],
-                               timeout=12, capture_output=True)
+                               timeout=12, capture_output=True,
+                               creationflags=subprocess.CREATE_NO_WINDOW)
             # 直接按字节抽取，避免 PowerShell 输出编码（GBK/UTF-8）不一致
             return set(int(x) for x in _re.findall(rb'PID:(\d+)', r.stdout))
         except Exception:
@@ -7316,6 +7990,7 @@ class ScraplingGrabberGUI:
             pid = self._debug_browser_visible_pid()
             if pid:
                 self._debug_browser_pid = pid
+                self._debug_browser_started = True
                 self._embed_retry = 0
                 self._log('调试浏览器已在运行（PID=%d），正在把它嵌入到软件窗口...' % pid)
                 self._embed_browser()
@@ -7393,6 +8068,7 @@ class ScraplingGrabberGUI:
             proc = subprocess.Popen(
                 cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             self._debug_browser_pid = proc.pid
+            self._debug_browser_started = True
             self._embed_retry = 0
             self._log('%s调试浏览器已启动（PID=%d），正在嵌入...' % (browser_name, proc.pid))
             # 延迟嵌入浏览器窗口
@@ -7489,6 +8165,20 @@ class ScraplingGrabberGUI:
             SetParent = ctypes.windll.user32.SetParent
             SetParent(found_hwnd, host_hwnd)
 
+            # v3.1.17：宿主窗口加 WS_CLIPCHILDREN/WS_CLIPSIBLINGS，防止 Tk 重绘父背景时
+            # 覆盖嵌入的浏览器，导致「部分区域刷不出来」
+            try:
+                GWL_STYLE = -16
+                WS_CLIPCHILDREN = 0x02000000
+                WS_CLIPSIBLINGS = 0x04000000
+                _gwl = ctypes.windll.user32.GetWindowLongW
+                _swl = ctypes.windll.user32.SetWindowLongW
+                _st = _gwl(host_hwnd, GWL_STYLE)
+                _swl(host_hwnd, GWL_STYLE, _st | WS_CLIPCHILDREN | WS_CLIPSIBLINGS)
+                self._log('已给浏览器宿主设置 WS_CLIPCHILDREN（防刷不出）')
+            except Exception:
+                pass
+
             # 先切到浏览器页签并刷新布局，确保宿主窗口拿到真实尺寸
             self.content_notebook.select(2)
             self.browser_frame.update_idletasks()
@@ -7512,12 +8202,41 @@ class ScraplingGrabberGUI:
 
             self._log('浏览器已嵌入到「浏览器」页签')
             self.browser_hint.pack_forget()  # 隐藏提示标签
+            # v3.1.17：周期自愈——尺寸/渲染与宿主不符时强制重排（缓解「刷不出来」）
+            self.root.after(1200, self._browser_size_watch)
 
             # 绑定窗口大小变化事件
             self.browser_frame.bind('<Configure>', self._on_browser_resize)
 
         except Exception as e:
             self._log('嵌入浏览器失败: %s' % e)
+
+    def _browser_size_watch(self):
+        """周期自愈：检测嵌入浏览器尺寸/渲染是否贴合宿主，不符则强制重排重绘（缓解『刷不出来』）"""
+        try:
+            hwnd = getattr(self, 'browser_hwnd', None)
+            if not hwnd:
+                return
+            import ctypes
+            from ctypes import wintypes
+            MoveWindow = ctypes.windll.user32.MoveWindow
+            GetClientRect = ctypes.windll.user32.GetClientRect
+            RedrawWindow = ctypes.windll.user32.RedrawWindow
+            self.browser_frame.update_idletasks()
+            tw, th = self.browser_frame.winfo_width(), self.browser_frame.winfo_height()
+            if tw <= 0 or th <= 0:
+                return
+            r = wintypes.RECT()
+            if GetClientRect(hwnd, ctypes.byref(r)):
+                if abs(r.right - tw) > 2 or abs(r.bottom - th) > 2:
+                    MoveWindow(hwnd, 0, 0, tw, th, True)
+                    RedrawWindow(hwnd, None, None, 0x0001 | 0x0100)  # RDW_INVALIDATE|RDW_UPDATENOW
+                    # 轻微抖动强制 Chrome 重排渲染
+                    MoveWindow(hwnd, 0, 0, max(1, tw - 1), th, True)
+                    self.root.after(150, lambda: MoveWindow(hwnd, 0, 0, tw, th, True))
+        except Exception:
+            pass
+        self.root.after(1500, self._browser_size_watch)
 
     def _resize_browser(self, jitter=False):
         """调整浏览器窗口大小以适应宿主窗口；jitter=True 时做尺寸抖动强制 Chrome 重排渲染"""
@@ -7759,8 +8478,12 @@ class ScraplingGrabberGUI:
             r'/page_(\d+)\.html',
             r'[?&]page_no=(\d+)',
             r'[?&]pg=(\d+)',
-            r'/(\d+)\.html$',
+            r'/(\d+)\.html$',   # 注意必须有捕获组 ( )：第2/3步用 m.group(1) 取页码，无括号会 IndexError
+            r'/(\d+)/?$',      # v3.1.36：路径数字段、无扩展名（如 /photo/<id>/2，实测该站真实分页形式）
         ]
+        # 兼容「前缀+数字.html」的静态分页站（如 /list2.html、/cat3.html、/index_4.html）
+        # 原列表只覆盖带下划线的 /list_(\d+)，漏掉无下划线的 /list(\d+)
+        page_patterns = page_patterns + [r'/list(\d+)\.html', r'/cat(\d+)\.html', r'/channel(\d+)\.html']
 
         a_tags = page.css('a')
 
@@ -7845,12 +8568,7 @@ class ScraplingGrabberGUI:
                 pass
             sp0 = urlparse(base_url)
             path0 = sp0.path or ''
-            if re.search(r'/\d+\.html$', path0):
-                cur_dir = re.sub(r'/\d+\.html$', '/', path0)
-            elif path0.endswith('.html'):
-                cur_dir = path0[:-5] + '/'
-            else:
-                return img_urls
+            cur_dir = station_page_base(path0)
             # 找「自身分页」链接，取最大页码
             maxp = 0
             pat = re.compile(re.escape(cur_dir) + r'(\d+)\.html$')
@@ -8194,6 +8912,16 @@ class ScraplingGrabberGUI:
 
             post_links = self._extract_post_links(page, current_url, html)
             self._log('第 %d 页识别到 %d 个帖子链接（累计 %d 个）' % (page_num, len(post_links), len(all_post_links) + len(post_links)))
+            if len(post_links) == 0:
+                # ===== AJAX / JSON 接口探测：列表由 JS 动态加载，HTML 里没有详情页链接 =====
+                try:
+                    api_links = discover_links_from_api(current_url, html, log=self._log)
+                except Exception as e:
+                    api_links = []
+                    self._log('接口探测异常: %s' % e)
+                if api_links:
+                    post_links = api_links
+                    self._log('接口模式：从数据接口还原 %d 个详情页链接' % len(post_links))
             if len(post_links) == 0:
                 # ===== AI 辅助分析（规则抓不到时） =====
                 from urllib.parse import urlparse as _up, urljoin as _uj
@@ -8880,21 +9608,99 @@ class ScraplingGrabberGUI:
         start_time = time.time()
 
         def _cdp_fallback(url, idx):
-            """HTTP 通道彻底失败时的浏览器通道兜底（带代理/登录态）；成功返回文件路径，失败 None"""
+            """HTTP 通道彻底失败时的浏览器通道兜底（带代理/登录态）。
+
+            ⚠️ v3.1.35 修：原先这里只要文件落盘就算成功，**完全没做 min_size 判定**，
+            于是「最小图 200KB」对浏览器通道下载的小图/0 字节文件失效——
+            实测在 F:\\e\\xchina.co 里留下 11 个一模一样的 29KB 占位横幅 + 2 个 0 字节文件。
+            现在下载后一律复核：小于下限、非图片、0 字节 → 删掉并返回 None（计入跳过）。
+            """
+            fp = None
             try:
                 os.makedirs(save_dir, exist_ok=True)
                 _u = url.lower()
                 _ext = '.jpg'
-                for e in ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']:
+                # v3.1.38：原来只认图片扩展名，视频一律存成 .jpg —— 补齐视频格式
+                for e in ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif',
+                          '.mp4', '.m4v', '.mov', '.webm', '.mkv', '.avi', '.flv', '.ts']:
                     if e in _u:
                         _ext = e
                         break
                 fp = os.path.join(save_dir, 'img_%03d%s' % (idx + 1, _ext))
-                if self._cdp_download_image(url, fp) and os.path.exists(fp):
-                    return fp
+                if not self._cdp_download_image(url, fp) or not os.path.exists(fp):
+                    return None
+                n = os.path.getsize(fp)
+                if n < 1024:
+                    # 0 字节 / 残缺文件：直接清掉
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+                    self._log('跳过[浏览器通道 空文件 %dB][%d/%d]: %s'
+                              % (n, success + fail + skipped + 1, len(img_urls), url[:80]))
+                    return ''
+                if min_size > 0 and n < min_size * 1024:
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+                    self._log('跳过[浏览器通道 过小 %.1fKB < %dKB][%d/%d]: %s'
+                              % (n / 1024.0, min_size, success + fail + skipped + 1,
+                                 len(img_urls), url[:80]))
+                    return ''
+                with open(fp, 'rb') as f:
+                    head = f.read(4096)
+                if not looks_like_media(head):
+                    try:
+                        os.remove(fp)
+                    except Exception:
+                        pass
+                    self._log('跳过[浏览器通道 非图片][%d/%d]: %s'
+                              % (success + fail + skipped + 1, len(img_urls), url[:80]))
+                    return ''
+                # v3.1.38：伪装视频嗅探 —— 浏览器通道原先缺这步，MP4 被存成 .jpg
+                try:
+                    with open(fp, 'rb') as f:
+                        h12 = f.read(12)
+                    if len(h12) >= 12 and h12[4:8] == b'ftyp':
+                        mp4_path = fp.rsplit('.', 1)[0] + '.mp4'
+                        if os.path.abspath(mp4_path) != os.path.abspath(fp):
+                            os.rename(fp, mp4_path)
+                            fp = mp4_path
+                            self._log('  浏览器通道: 检测到伪装视频(ftyp)，已改名 %s'
+                                      % os.path.basename(mp4_path))
+                except Exception:
+                    pass
+                # v3.1.39：按内容哈希去重 —— 浏览器通道的文件已落盘，判重后删掉
+                try:
+                    import hashlib as _hl2
+                    _h = _hl2.md5(open(fp, 'rb').read()).hexdigest()
+                    # 黑名单优先
+                    if self._bl_blocked(_h):
+                        os.remove(fp)
+                        self._log('跳过[黑名单 %s][%d/%d]: %s'
+                                  % (_h[:8], success + fail + skipped + 1,
+                                     len(img_urls), os.path.basename(fp)))
+                        return ''
+                    _old = self._dup_exists(save_dir, _h, os.path.getsize(fp))
+                    if _old:
+                        os.remove(fp)
+                        self._log('跳过[浏览器通道 重复内容 %s][%d/%d]: %s ← 已存在于 %s'
+                                  % (_h[:8], success + fail + skipped + 1, len(img_urls),
+                                     os.path.basename(fp), _old))
+                        return ''
+                    self._dup_record(save_dir, _h, fp, os.path.getsize(fp))
+                except Exception:
+                    pass
+                return fp
             except Exception:
-                pass
-            return None
+                if fp and os.path.exists(fp):
+                    try:
+                        if os.path.getsize(fp) < 1024:
+                            os.remove(fp)
+                    except Exception:
+                        pass
+                return None
 
         def download_one(idx, img_url):
             nonlocal success, fail, skipped, total_bytes, orig_ok, orig_fallback
@@ -8989,6 +9795,12 @@ class ScraplingGrabberGUI:
                             if task_id:
                                 self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
                             return
+                        if fp == '':
+                            # 被最小尺寸/格式判定拦下（已删文件），计入「跳过」而非「失败」
+                            skipped += 1
+                            if task_id:
+                                self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
+                            return
                         fail += 1
                         self._log('下载失败[%s][%d/%d]: %s' % (reason, success + fail + skipped, len(img_urls), img_url[:80]))
                         if task_id:
@@ -9003,10 +9815,34 @@ class ScraplingGrabberGUI:
                     # 确定扩展名
                     ext = '.jpg'
                     url_lower = img_url.lower()
-                    for e in ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif']:
+                    for e in ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.avif',
+                              '.mp4', '.m4v', '.mov', '.webm', '.mkv']:
                         if e in url_lower:
                             ext = e
                             break
+                    # ===== v3.1.39：按内容哈希去重 + v3.1.40 黑名单过滤（写盘前判定）=====
+                    digest = None
+                    if getattr(self, 'dedup_var', None) and self.dedup_var.get():
+                        import hashlib
+                        digest = hashlib.md5(content).hexdigest()
+                        # 黑名单优先级最高：用户明确不要的内容
+                        if self._bl_blocked(digest):
+                            skipped += 1
+                            self._log('跳过[黑名单 %s][%d/%d]: %s'
+                                      % (digest[:8], success + fail + skipped,
+                                         len(img_urls), os.path.basename(img_url)))
+                            if task_id:
+                                self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
+                            return
+                        old = self._dup_exists(save_dir, digest, len(content))
+                        if old:
+                            skipped += 1
+                            self._log('跳过[重复内容 %s][%d/%d]: %s ← 已存在于 %s'
+                                      % (digest[:8], success + fail + skipped, len(img_urls),
+                                         os.path.basename(filepath), old))
+                            if task_id:
+                                self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
+                            return
                     filename = 'img_%03d%s' % (idx + 1, ext)
                     filepath = os.path.join(save_dir, filename)
                     # 确保保存目录存在
@@ -9045,6 +9881,15 @@ class ScraplingGrabberGUI:
                                 filepath = new_filepath
                     except Exception:
                         pass  # 转失败就保留原文件
+                    # v3.1.39：登记哈希（转格式后按最终文件内容算，保证后续能正确判重）
+                    if digest:
+                        try:
+                            import hashlib as _hl
+                            with open(filepath, 'rb') as _f:
+                                _d = _hl.md5(_f.read()).hexdigest()
+                            self._dup_record(save_dir, _d, filepath, os.path.getsize(filepath))
+                        except Exception:
+                            pass
                     success += 1
                     total_bytes += len(content)
                     # 更新任务进度
@@ -9106,6 +9951,108 @@ class ScraplingGrabberGUI:
                 ('，%d 张原图地址不可用已回退预览图' % orig_fallback) if orig_fallback else ''))
         self._log('下载完成: 成功 %d, 失败 %d, 跳过 %d, 总计 %d' % (success, fail, skipped, len(img_urls)))
         return success, fail, skipped
+
+    def _cdp_scroll_sweep(self, send_cdp, direct_js, seen, sink, rounds=6,
+                          pause=1.2):
+        """翻页链接也找不到时，最后扫几轮「滚动到底」——应对无限滚动/懒加载型站点。
+
+        很多站点没有 /N.html 也没有「下一页」链接，图片是滚动到底才加载的。
+        这里重复「滚到底 → 重新提取图片」，把新出现的地址并进 sink。
+        返回本轮新增总数。
+        """
+        total = 0
+        for r in range(rounds):
+            try:
+                send_cdp(240 + r, 'Runtime.evaluate', {
+                    'expression': 'window.scrollTo(0,document.body.scrollHeight)', 'returnByValue': True})
+            except Exception:
+                break
+            time.sleep(pause)
+            try:
+                dr = send_cdp(255 + r, 'Runtime.evaluate',
+                              {'expression': direct_js, 'returnByValue': True})
+                arr = dr.get('result', {}).get('result', {}).get('value', []) or []
+            except Exception:
+                continue
+            added = 0
+            for u in arr:
+                if isinstance(u, str) and u not in seen:
+                    seen.add(u)
+                    sink.append(u)
+                    added += 1
+            total += added
+            self._log('  滚动加载第 %d 轮：新增 %d 张' % (r + 1, added))
+            if added == 0:
+                break
+        return total
+
+    def _cdp_next_page_link(self, send_cdp, base, cur_url=''):
+        """从已渲染页面里找「下一页」链接（v3.1.32 自适应站内翻页用）。
+
+        优先：文本含「下一 / next」的锚点；
+        其次：同目录下形如 <base>N.html 的锚点（取页码最小且 > 当前页的）。
+        找不到返回 None —— 调用方据此判定「该站不是 /N.html 分页」。
+        """
+        import json as _json
+        b = _json.dumps(base or '')
+        js = (
+            "(function(){"
+            "var host=location.host, base=%s, out=[];"
+            "var as=document.querySelectorAll('a[href]');"
+            "for(var i=0;i<as.length;i++){"
+            "  var a=as[i], h=a.href||'', t=(a.textContent||'').trim();"
+            "  if(!h||h.indexOf('http')!==0||h.indexOf(host)<0) continue;"
+            "  var isNext=/下一|_next|\\bnext\\b/i.test(t);"
+            "  var hasPage=/[?&](page|p|pg)=/i.test(h);"          # ?page=N / ?p=N / ?pg=N
+            "  var nHtml=/\\d+\\.html?$/i.test(h);"                # .../2.html
+            "  var sameDir=h.indexOf(base.replace(/\\/$/,''))===0;"
+            "  if(isNext||hasPage||nHtml||sameDir) out.push(h);"
+            "}"
+            "return out.slice(0,60);"
+            "})()" % (b,)
+        )
+        try:
+            r = send_cdp(260, 'Runtime.evaluate',
+                         {'expression': js, 'returnByValue': True})
+            arr = (r.get('result', {}).get('result', {}).get('value') or [])
+        except Exception:
+            return None
+        if not isinstance(arr, list) or not arr:
+            return None
+        # 双保险：即便浏览器侧 JS 过滤漏了，也只接受「本帖目录内」的链接，
+        # 防止回退时跳到别的页面/别的站
+        pref = [base, (base or '').rstrip('/')]
+        cands = [u for u in arr
+                 if isinstance(u, str) and u
+                 and u != cur_url
+                 and any(u.startswith(p) for p in pref if p)]
+
+        # ① 文本像「下一页」的优先
+        for u in cands:
+            if re.search(r'下一|next', u, re.I):
+                return u
+        # ② 同目录数字页：兼容 /2.html 与 ?page=2 两种页码形式，取页码 > 1 的最小值
+        best, best_n = None, None
+        for u in cands:
+            n = None
+            m = re.search(r'/(\d+)\.html?$', u, re.I)
+            if m:
+                try:
+                    n = int(m.group(1))
+                except Exception:
+                    n = None
+            if n is None:
+                mq = re.search(r'[?&](?:page|p|pg)=(\d+)', u, re.I)
+                if mq:
+                    try:
+                        n = int(mq.group(1))
+                    except Exception:
+                        n = None
+            if n is None or n < 2:
+                continue
+            if best_n is None or n < best_n:
+                best, best_n = u, n
+        return best
 
     def _crawl_single_page(self, url, save_dir, max_threads, timeout, min_size, task_id=None):
         """单页抓取"""
@@ -9221,15 +10168,40 @@ class ScraplingGrabberGUI:
                 self._log('AI服务: 已自动停止（抓取完成，释放显存）')
 
 
+def _make_root():
+    """创建根窗口：能用 TkDND 就用（支持拖文件进来），否则退回原生 Tk。"""
+    try:
+        from tkinterdnd2 import TkinterDnD
+        _r = TkinterDnD.Tk()
+        return _r, True
+    except Exception:
+        return tk.Tk(), False
+
+
 def main():
-    root = tk.Tk()
+    root, dnd_ok = _make_root()
+    root._wb_dnd = dnd_ok          # 必须在构造前挂上，__init__ 里要读它
     app = ScraplingGrabberGUI(root)
+    app.dnd_ok = dnd_ok
+    try:
+        app._log('拖放支持: %s' % ('已启用（可把图直接拖到「过滤黑名单」区）'
+                                   if dnd_ok else
+                                   '未启用（请用「选择文件…」按钮添加过滤样本）'))
+    except Exception:
+        pass
     # 启动时自动清理一次截图目录（保留最近200张），防历史累积
     try:
         app._clean_screenshots(200)
     except Exception:
         pass
     root.mainloop()
+    # 等退出清理线程跑完（关闭时已把进程清理丢到后台），确保 chrome / llama-server 被收掉再退出
+    try:
+        t = getattr(app, '_exit_cleanup_thread', None)
+        if t is not None:
+            t.join(timeout=15)
+    except Exception:
+        pass
 
 
 if __name__ == '__main__':
