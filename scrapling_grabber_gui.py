@@ -691,7 +691,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v3.1.46'
+APP_VERSION = 'v3.1.47'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -9440,6 +9440,66 @@ class ScraplingGrabberGUI:
             pass
         return None
 
+    def _declared_total(self, html):
+        """从页面文案里读「共 24 套 / 全部 24 套图 / 共 120 个」这类声明总数；读不到返回 0。
+
+        只用于校验翻页有没有收全，不参与「抓多少个」的决策。
+        """
+        try:
+            txt = re.sub(r'<[^>]+>', ' ', html or '')
+            txt = re.sub(r'\s+', ' ', txt)
+            for pat in (r'共\s*(\d{1,5})\s*(?:套|个|篇|部|条)',
+                        r'全部\s*(\d{1,5})\s*(?:套|个|篇|部|条)',
+                        r'(\d{1,5})\s*套图'):
+                mm = re.search(pat, txt)
+                if mm:
+                    n = int(mm.group(1))
+                    if 0 < n < 100000:
+                        return n
+        except Exception:
+            pass
+        return 0
+
+    def _find_full_list_url(self, html, base_url):
+        """聚合主页 → 它的「全量列表」子页；不是聚合页 / 找不到就返回 None。
+
+        v3.1.47 实例（xchina01 模特页）：
+          https://xchina01.com/model/<id>          ← 简介 + 最新 12 套，写着「共 24 套」
+          https://xchina01.com/model-photos/<id>   ← 真正的 24 套全量列表（带 rel=next 分页）
+        老逻辑把主页当列表页，24 套永远只收到 12 套。
+        """
+        try:
+            from urllib.parse import urljoin, urlsplit as _us
+            sp = _us(base_url)
+            cur_path = (sp.path or '').rstrip('/')
+            m = re.match(r'^/(?:model|tag|tags|category|categories|studio|studios|series)'
+                         r'/([0-9A-Za-z_-]{4,})$', cur_path)
+            if not m:
+                return None
+            ident = m.group(1)
+            fallback = None
+            for raw in re.findall(r'href="([^"#]+)"', html or ''):
+                h = raw.replace('&amp;', '&').strip()
+                if not h or h.startswith(('javascript:', 'mailto:')):
+                    continue
+                try:
+                    q = _us(urljoin(base_url, h))
+                except Exception:
+                    continue
+                if q.netloc != sp.netloc:
+                    continue
+                p = (q.path or '').rstrip('/')
+                if not p or p == cur_path or ident not in p:
+                    continue
+                # 优先「同 ID 的全量列表」：/model-photos/<id>、/tag-photos/<id> …
+                if re.search(r'/(?:[\w-]*(?:photos|albums|posts|works|list))(?:/|$)', p):
+                    return urljoin(base_url, h)
+                if fallback is None and p.count('/') >= 1 and ident in p:
+                    fallback = urljoin(base_url, h)
+            return fallback
+        except Exception:
+            return None
+
     def _crawl_whole_site(self, url, save_dir, max_threads, timeout, post_range, min_size):
         """全站抓取：列表页翻页+进详情页抓取"""
         from urllib.parse import urlparse
@@ -9498,6 +9558,8 @@ class ScraplingGrabberGUI:
             self._log('增量追平已启用：库内已有 %d 个完成记录' % len(_done_urls))
         _stale_pages = 0     # 连续「整页都是已抓过」的页数
         _total_pages = 0     # 站点分页器给出的总页数（0 = 未探到）
+        _full_list_switched = False   # v3.1.47：是否已从聚合主页切到全量列表
+        _declared = 0                 # 页面自己声明的总数（「共 24 套」），只用于校验与日志
 
         while current_url and page_num <= max_pages:
             if self.stop_flag.is_set():
@@ -9535,6 +9597,18 @@ class ScraplingGrabberGUI:
                     continue
                 self._log('  无法推导下一页地址，停止翻页')
                 break
+
+            # ===== v3.1.47：聚合主页只展示前 N 条，全量列表在子页 =====
+            # /model/<id> 这类模特主页 = 「简介 + 最新 12 套」，页面上写着「共 24 套」，
+            # 另外 12 套在 /model-photos/<id> 里。老逻辑把主页当列表页直接收帖子，
+            # 于是 24 套永远只抓到 12 个 —— 看起来就像「数量设置没生效」。
+            if not _full_list_switched:
+                _full = self._find_full_list_url(html, current_url)
+                if _full:
+                    self._log('当前是聚合主页（只展示最新一部分），改抓全量列表: %s' % _full)
+                    _full_list_switched = True
+                    current_url = _full
+                    continue
 
             post_links = self._extract_post_links(page, current_url, html)
             self._log('第 %d 页识别到 %d 个帖子链接（累计 %d 个）' % (page_num, len(post_links), len(all_post_links) + len(post_links)))
@@ -9594,6 +9668,13 @@ class ScraplingGrabberGUI:
             else:
                 all_post_links.extend(post_links)
 
+            # ===== v3.1.47：对齐页面自己声明的总数（「共 24 套」）=====
+            # 单独用来校验「翻页到底有没有收全」：收满就停，收不满且没有下一页时会给出提示。
+            if not _declared:
+                _declared = self._declared_total(html)
+                if _declared:
+                    self._log('  页面声明共 %d 套/条' % _declared)
+
             # ===== v3.1.44：探总页数（只做一次）=====
             # 打开第一页就能从分页器看到共几页，没必要拿「最多页」瞎猜——
             # 站点说 12 页就翻 12 页，站点说 4 页就只翻 4 页。
@@ -9636,6 +9717,10 @@ class ScraplingGrabberGUI:
                 page_num += 1
             else:
                 self._log('没有下一页了，停止翻页（当前页识别到 %d 个帖子）' % len(post_links))
+                if _declared and len(all_post_links) < _declared:
+                    self._log('  ⚠ 页面声明共 %d 套，实际只收到 %d 套：可能还有「更多/全部」子页没跟进去，'
+                              '把起始网址换成那个子页再跑一次就能抓全。'
+                              % (_declared, len(all_post_links)))
                 break
 
         # 去重（最严格的去重逻辑，确保同一个帖子绝对不会被下载多遍）
@@ -9722,6 +9807,7 @@ class ScraplingGrabberGUI:
 
         success_count = 0
         fail_count = 0
+        failed_items = []          # v3.1.47：失败的帖子 + 原因，收尾统一打印，别让人猜
         count_lock = threading.Lock()
 
         def crawl_single_post(index, post_url, task_id):
@@ -9737,8 +9823,28 @@ class ScraplingGrabberGUI:
             self._log('[%d/%d] 正在抓取: %s' % (index + 1, len(post_links), post_url))
             self._update_task(task_id, status='抓取中')
             try:
-                # 抓取帖子页面
-                post_html, post_page = self._fetch_page(post_url, timeout)
+                # ===== v3.1.47：单帖抓取也重试 3 次 =====
+                # 之前只给「列表页」做了换出口重试，帖子页失败一次就直接判死：
+                # 24 套里挂 3 个、只剩 21 个，用户看到的就是「明明有 24 套，却只抓了 9 个目录」。
+                # CDP 导航抖动、单页慢加载都很常见，重试一次基本就过。
+                post_html = post_page = None
+                _last_e = None
+                for _pat in range(1, 4):
+                    if self.stop_flag.is_set():
+                        return
+                    try:
+                        post_html, post_page = self._fetch_page(post_url, timeout)
+                        if post_page is not None:
+                            break
+                        _last_e = '页面为空'
+                    except Exception as _pe:
+                        _last_e = _pe
+                        self._log('  第 %d 次抓取失败: %s' % (_pat, str(_pe)[:110]))
+                    if _pat < 3:
+                        self._log('  重试（%d/3）...' % (_pat + 1))
+                        time.sleep(1.5 * _pat)
+                if post_page is None:
+                    raise Exception('连续 3 次抓不到页面: %s' % str(_last_e)[:100])
 
                 # 提取帖子标题
                 title = ''
@@ -9830,6 +9936,10 @@ class ScraplingGrabberGUI:
                 self._update_task(task_id, status='失败')
                 with count_lock:
                     fail_count += 1
+                    try:
+                        failed_items.append((post_url, str(e)[:120]))
+                    except Exception:
+                        pass
 
         # 使用线程池并发下载
         self._log('开始并发下载，线程数=%d，共%d个帖子' % (max_threads, len(post_links)))
@@ -9851,6 +9961,12 @@ class ScraplingGrabberGUI:
                     self._log('任务异常: %s' % e)
 
         self._log('全站抓取完成: 成功 %d, 失败 %d' % (success_count, fail_count))
+        if failed_items:
+            self._log('失败清单（共 %d 个，可直接点「重试失败」）：' % len(failed_items))
+            for _fu, _fr in failed_items[:20]:
+                self._log('  ✗ %s — %s' % (_fu, _fr))
+            if len(failed_items) > 20:
+                self._log('  …… 其余 %d 个略' % (len(failed_items) - 20))
         # 保存最终进度
         if completed_urls:
             self._save_progress(save_dir, completed_urls)
