@@ -691,7 +691,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v3.1.47'
+APP_VERSION = 'v3.1.48'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -7519,6 +7519,7 @@ class ScraplingGrabberGUI:
                         # 复用现有标签页，不创建新标签
                         self._log('CDP浏览器模式: 复用已打开的浏览器标签页' + ('' if not need_navigate else '（导航到目标URL）'))
                         ws = websocket.create_connection(reuse_ws_url, timeout=timeout + 10)
+                        _ws_url = reuse_ws_url
                     else:
                         # 获取浏览器级调试连接（用于创建/关闭标签页）
                         ver_resp = requests.get('http://127.0.0.1:9222/json/version', timeout=5)
@@ -7568,18 +7569,61 @@ class ScraplingGrabberGUI:
                             raise Exception('无法获取新标签页的调试地址')
 
                         ws = websocket.create_connection(tab_ws_url, timeout=timeout + 10)
+                        _ws_url = tab_ws_url
 
-                    # 辅助函数：发送CDP命令并等待对应ID的响应（忽略事件消息）
-                    def send_cdp(cmd_id, method, params=None):
+                    # ===== v3.1.48：CDP 连接自愈 =====
+                    # 实测（2026-12-02 日志）：整轮抓取里 WinError 10053「主机中的软件中止了一个
+                    # 已建立的连接」出现 30 次，每次都发生在站内翻页第 2~4 页之间，异常被外层
+                    # 「站内翻页出错（忽略）」吞掉 → 该帖只保住前几页。72P 的相册只抓到 30P、
+                    # 后面的视频没下，根因就在这里：连接断了，不是站点没有内容。
+                    # 现在发命令失败就重连（同一标签页 → 退而求其次换一个标签页），然后重发。
+                    _ws_holder = {'ws': ws, 'url': _ws_url}
+
+                    def _reconnect_cdp(_old):
+                        try:
+                            _old.close()
+                        except Exception:
+                            pass
+                        try:
+                            return websocket.create_connection(_ws_holder['url'], timeout=timeout + 10)
+                        except Exception:
+                            pass
+                        try:
+                            _tabs2 = requests.get('http://127.0.0.1:9222/json', timeout=5).json()
+                            for _t2 in _tabs2:
+                                if _t2.get('type') == 'page' and str(_t2.get('url', '')).startswith('http'):
+                                    try:
+                                        return websocket.create_connection(
+                                            _t2['webSocketDebuggerUrl'], timeout=timeout + 10)
+                                    except Exception:
+                                        continue
+                        except Exception:
+                            pass
+                        return None
+
+                    # 辅助函数：发送CDP命令并等待对应ID的响应（忽略事件消息；断线自动重连重发）
+                    def send_cdp(cmd_id, method, params=None, _retry=0):
                         cmd = {'id': cmd_id, 'method': method}
                         if params:
                             cmd['params'] = params
-                        ws.send(json.dumps(cmd))
-                        while True:
-                            msg = json.loads(ws.recv())
-                            if msg.get('id') == cmd_id:
-                                return msg
-                            # 事件消息，继续等待
+                        try:
+                            _w = _ws_holder['ws']
+                            _w.send(json.dumps(cmd))
+                            while True:
+                                msg = json.loads(_w.recv())
+                                if msg.get('id') == cmd_id:
+                                    return msg
+                                # 事件消息，继续等待
+                        except Exception as _ce:
+                            if _retry >= 3:
+                                raise
+                            _nw = _reconnect_cdp(_ws_holder['ws'])
+                            if _nw is None:
+                                raise
+                            _ws_holder['ws'] = _nw
+                            self._log('  CDP 连接中断(%s)，已重连，第 %d 次重发 %s'
+                                      % (str(_ce)[:50], _retry + 1, method))
+                            return send_cdp(cmd_id, method, params, _retry + 1)
 
                     # 导航到用户输入的URL（复用标签且URL一致时跳过导航，避免触发反爬）
                     if need_navigate:
@@ -7599,15 +7643,15 @@ class ScraplingGrabberGUI:
                     wait_start = time.time()
                     while not load_event_detected and time.time() - wait_start < 15:
                         try:
-                            ws.settimeout(1)
-                            msg = json.loads(ws.recv())
+                            _ws_holder['ws'].settimeout(1)
+                            msg = json.loads(_ws_holder['ws'].recv())
                             if msg.get('method') == 'Page.loadEventFired':
                                 load_event_detected = True
                                 break
                         except Exception:
                             # 超时继续等待
                             pass
-                    ws.settimeout(None)
+                    _ws_holder['ws'].settimeout(None)
 
                     # 如果没有检测到加载事件，额外等待3秒
                     if not load_event_detected:
@@ -7725,8 +7769,7 @@ class ScraplingGrabberGUI:
                             if _alb0 and self._cdp_direct_urls:
                                 _kept = []
                                 for _u0 in self._cdp_direct_urls:
-                                    _mm0 = re.search(r'/(?:photos2?)/([0-9a-f]{6,})/', _u0)
-                                    if _mm0 and _mm0.group(1) != _alb0:
+                                    if not self._keep_xc_url(_u0, _alb0):
                                         continue
                                     _kept.append(_u0)
                                 if len(_kept) < len(self._cdp_direct_urls):
@@ -7787,11 +7830,8 @@ class ScraplingGrabberGUI:
                                 _ok_form = None  # 记住一次就有效的地址形式，后面不再四个都试
 
                                 def _keep(uu):
-                                    """只收本相册的图：地址里明写着别的相册 ID 的（推荐位/广告）直接丢。"""
-                                    if not _alb:
-                                        return True
-                                    mm = re.search(r'/(?:photos2?)/([0-9a-f]{6,})/', uu)
-                                    return (mm.group(1) == _alb) if mm else True
+                                    """只收本相册的图：别的相册 / 头像 / 推荐位 / JS 误抓碎片统统丢掉。"""
+                                    return self._keep_xc_url(uu, _alb)
 
                                 for n in range(_p0 + 1, _cap + 1):
                                     if self.stop_flag.is_set():
@@ -7943,7 +7983,8 @@ class ScraplingGrabberGUI:
                                             nxt = nx
                                         break
                         except Exception as _ape:
-                            self._log('站内翻页出错（忽略）: %s' % _ape)
+                            self._log('站内翻页中断（%s）→ 已抓到 %d 张，后续页未抓'
+                                      % (str(_ape)[:80], len(self._cdp_direct_urls)))
                         # ===== 视频轮播：点"下一个"收集同页多个视频（3/3 这种看图器）=====
                         try:
                             for _v in range(10):
@@ -7962,7 +8003,10 @@ class ScraplingGrabberGUI:
                     except Exception as _e:
                         self._cdp_direct_urls = []
                         self._log('CDP直读原图: 提取失败（忽略，走HTML解析）: %s' % _e)
-                    ws.close()
+                    try:
+                        _ws_holder['ws'].close()
+                    except Exception:
+                        pass
 
                     # 关闭独立标签页（复用用户标签页时不关闭）
                     if bws is not None:
@@ -9165,8 +9209,17 @@ class ScraplingGrabberGUI:
                             pass
                     streams_all.extend(self._page_stream_urls)   # 子页里的 m3u8 也收上
                 except Exception as e:
-                    self._log('  第 %d 页抓取失败: %s' % (n, str(e)[:100]))
-                    sub_imgs = []
+                    # v3.1.48：连接断了不能当作「这页没图」继续往下走（那样会静默少抓几页）。
+                    # send_cdp 已自带重连重发，这里再给整页一次机会；仍旧失败就如实停下。
+                    self._log('  第 %d 页抓取失败: %s（重试一次）' % (n, str(e)[:100]))
+                    try:
+                        sub_html, sub_page = self._fetch_page(nxt, timeout)
+                        sub_imgs = self._extract_images_from_page(sub_page, nxt, sub_html)
+                        streams_all.extend(self._page_stream_urls)
+                    except Exception as e2:
+                        self._log('  第 %d 页重试仍失败: %s → 站内翻页中断，只抓到前 %d 页'
+                                  % (n, str(e2)[:90], n - 1))
+                        break
                 new = [u for u in sub_imgs if u not in seen]
                 for u in new:
                     seen.add(u)
@@ -9187,7 +9240,7 @@ class ScraplingGrabberGUI:
             self._page_stream_urls = streams_all   # 还原成"本帖所有页"的 m3u8 汇总，供外层取用
             return ordered
         except Exception as e:
-            self._log('  站内翻页出错（忽略）: %s' % e)
+            self._log('  站内翻页出错（忽略，按已抓到 %d 张继续）: %s' % (len(img_urls), e))
             return img_urls
 
     def _find_ffmpeg(self):
@@ -9459,6 +9512,32 @@ class ScraplingGrabberGUI:
         except Exception:
             pass
         return 0
+
+    # xchina 家族的域名：正文图/视频一定带相册 ID，不带的基本是头像、推荐位、站点素材
+    _XC_HOSTS = ('xchina01.com', 'img.xchina01.com', 'upload.xchina.io',
+                 'upload.xchina01.com', 'xchina.click', 'xchina.co')
+
+    def _keep_xc_url(self, u, alb):
+        """xchina 相册页的 URL 归属判定：只留本相册的正文资源（v3.1.48）。
+
+        老判据只挡「/photos/<别的相册ID>/」，没有相册段的一律放行 —— 于是
+        头像 upload.xchina.io/media/*、推荐位 xchina.click/upload/*、压缩 JS 里被
+        正则误抓的 `B.Mov`、被实体截断的 `&quot;chrome-extension://…` 全都进了
+        下载队列。日志里成片的「跳过[过小 …]」「下载失败[HTTP 404]」和任务行的
+        「部分失败」基本都是它们贡献的，还白白占着 4 个下载线程。
+        现在改成白名单：站点家族域名必须带本相册 ID 才留。
+        """
+        if not alb:
+            return True
+        ls = (u or '').lower()
+        if '&quot;' in ls or '&amp;' in ls or ls.startswith(('chrome-extension:', 'chrome:', 'data:')):
+            return False
+        # 视频封面（video-posters）是 1:1 小图，正文不需要
+        if '/video-posters/' in ls:
+            return False
+        if not any(h in ls for h in self._XC_HOSTS):
+            return True
+        return alb.lower() in ls
 
     def _find_full_list_url(self, html, base_url):
         """聚合主页 → 它的「全量列表」子页；不是聚合页 / 找不到就返回 None。
@@ -10966,6 +11045,13 @@ class ScraplingGrabberGUI:
         self._log('[2/3] 正在提取图片链接...')
         img_urls = self._extract_images_from_page(page, url, html)
         self._log('提取到 %d 张图片' % len(img_urls))
+        try:
+            _vids0 = [u for u in img_urls
+                      if u.lower().split('?')[0].endswith(('.mp4', '.webm', '.mov', '.m4v'))]
+            if _vids0:
+                self._log('本条含视频 %d 个（已在下载队列里，命名 img_*.mp4）' % len(_vids0))
+        except Exception:
+            pass
 
         # AI 看图调整策略：提取过少且AI可用时，让AI看页面判断加载方式并重新提取
         if len(img_urls) < 3 and (self.ai_ok or (self.ai_proc and self.ai_proc.poll() is None)) \

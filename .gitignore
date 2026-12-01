@@ -63,3 +63,4 @@ scrapling_grabber_gui.py.v*
 *.egg-info/
 .venv/
 venv/
+!/全能网页助手_GUI_v3.1.48.exe
