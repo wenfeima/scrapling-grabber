@@ -7716,6 +7716,25 @@ class ScraplingGrabberGUI:
                         dr = send_cdp(200, 'Runtime.evaluate', {'expression': direct_js, 'returnByValue': True})
                         durls = dr.get('result', {}).get('result', {}).get('value', []) or []
                         self._cdp_direct_urls = [u for u in durls if isinstance(u, str)]
+                        # v3.1.46：首屏也按相册 ID 过一遍。相册页底部永远挂着「相关推荐」，
+                        # 那些图属于别的相册，跟着首屏一起进了下载队列 —— 翻页那边有同样的
+                        # 过滤，这里补首屏，否则相册只有 2 页时看到的仍是「一堆广告图」。
+                        try:
+                            _am0 = re.search(r'/photos?/([0-9a-f]{6,})', url or '')
+                            _alb0 = _am0.group(1) if _am0 else ''
+                            if _alb0 and self._cdp_direct_urls:
+                                _kept = []
+                                for _u0 in self._cdp_direct_urls:
+                                    _mm0 = re.search(r'/(?:photos2?)/([0-9a-f]{6,})/', _u0)
+                                    if _mm0 and _mm0.group(1) != _alb0:
+                                        continue
+                                    _kept.append(_u0)
+                                if len(_kept) < len(self._cdp_direct_urls):
+                                    self._log('CDP直读原图: 丢弃 %d 个非本相册地址（推荐位/广告），保留 %d 张'
+                                              % (len(self._cdp_direct_urls) - len(_kept), len(_kept)))
+                                self._cdp_direct_urls = _kept
+                        except Exception:
+                            pass
                         if self._cdp_direct_urls:
                             self._log('CDP直读原图: 从渲染页面提取到 %d 个图片地址（srcset/data-*）' % len(self._cdp_direct_urls))
                         # ===== 站内翻页：拼 /N.html 逐页访问，合并去重（v3.1.15 起受「页码」约束）=====
