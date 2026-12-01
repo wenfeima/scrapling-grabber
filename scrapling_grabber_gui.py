@@ -333,6 +333,34 @@ def station_page_cap(max_pages, page_end):
     return mp if pe <= 0 else min(pe, mp)
 
 
+def url_page_no(u):
+    """从地址里取「第几页」：`/photo/<id>/2#pics`、`?page=2`、`/2.html` 都认；取不到返回 0。
+
+    v3.1.46 新增。翻页时用它校验「地址真的到第 N 页了吗」——
+    以前只数新增图片，站点把越界页 302 回最后一页时，程序还是会一直翻。
+    """
+    s = (u or '').strip()
+    if not s:
+        return 0
+    try:
+        m = re.search(r'[?&]page=(\d{1,4})', s)
+        if m:
+            return int(m.group(1))
+        # 末尾整段纯数字才算页码：相册 ID 是十六进制串，不会整段是纯数字
+        m = re.search(r'/(\d{1,4})(?:\.html)?/?(?:[?#].*)?$', s)
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return 0
+
+
+def title_page_no(t):
+    """从标题里取「第 N 页」（xchina 等站点靠标题报页码）；取不到返回 0。"""
+    m = re.search(r'第\s*(\d{1,4})\s*页', t or '')
+    return int(m.group(1)) if m else 0
+
+
 def station_page_base(url):
     """站内翻页的基准前缀：把当前页 URL 归一成「目录 + /」，后面直接拼 N.html。
 
@@ -344,18 +372,31 @@ def station_page_base(url):
     ⚠️ 旧实现对第 3 种用 `url[:-5] + '/'`，无条件砍掉末尾 5 个字符 ——
     于是 .../5f21a825bde96 被截成 .../5f21a825，后面拼出来的 2.html/3.html
     全部 404，表现就是「每个帖子都只抓第一页」。
+
+    v3.1.46：再加两条归一，都是实测日志暴露的坑 ——
+      · `#pics` 片段：xchina 靠片段触发相册脚本。片段留在 base 里会拼出
+        `<base>/3#pics/4#pics` 这种地址，浏览器只加载 `<base>/3`（片段不触发导航），
+        日志看着一路翻到第 18 页，实际永远停在同一页，只捞到每次刷新都不同的推荐图；
+      · 路径式页码 `/photo/<id>/2`：旧实现把 `/2` 当成 slug 的一部分，拼出
+        `/photo/<id>/2/3`（站点 302 回 `/2`），同样原地打转。
     """
     u = (url or '').strip()
     if not u:
         return u
-    # 形态 1：结尾是 /数字.html —— 只把最后一段换成 /
+    # ① 片段和查询串都不参与拼接（要带 query 的形式由 cands 里单独生成）
+    u = u.split('#', 1)[0].split('?', 1)[0]
+    # ② 结尾是 /数字.html —— 只把最后一段换成 /
     fixed = re.sub(r'/\d+\.html$', '/', u)
     if fixed != u:
         return fixed
-    # 形态 2：确实以 .html 结尾 —— 去掉 .html 再补 /
+    # ③ 路径式页码（xchina 新版）：.../<id>/2 → .../<id>/
+    m = re.match(r'^(?P<base>.*?)/(?P<n>\d{1,4})/?$', u)
+    if m and m.group('base'):
+        return m.group('base') + '/'
+    # ④ 确实以 .html 结尾 —— 去掉 .html 再补 /
     if u.lower().endswith('.html'):
         return u[:-5] + '/'
-    # 形态 3：裸 slug（或已带结尾斜杠）—— 只保证有结尾斜杠，绝不截断 ID
+    # ⑤ 裸 slug（或已带结尾斜杠）—— 只保证有结尾斜杠，绝不截断 ID
     return u if u.endswith('/') else u + '/'
 
 
@@ -650,7 +691,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v3.1.45'
+APP_VERSION = 'v3.1.46'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -7707,7 +7748,33 @@ class ScraplingGrabberGUI:
                                     self._log('站内翻页: 最多页不限 → 逐页翻到没有新图为止（兜底上限 %d 页）' % _cap)
                                 else:
                                     self._log('站内翻页: 第 2-%d 页（页码终止留空，只受「最多页」控制）' % _cap)
-                                for n in range(2, _cap + 1):
+                                # ===== v3.1.46：让翻页自己判断「到头了」=====
+                                # 旧逻辑只问「这一页有没有新 URL」。相册页底部永远挂着推荐位/广告，
+                                # 每刷一次都能凑出 3-5 张「新图」→ 新增恒 > 0 → 一路翻到兜底上限，
+                                # 日志就是「第 3 页新增 3 张…第 18 页新增 4 张」原地打转（每页 HTML 都是 267KB）。
+                                # 现在先问页面自己三件事：地址真到第 N 页了吗 / 图是本相册的吗 / 还有料吗。
+                                _p0 = url_page_no(url) or 1
+                                _alb = ''
+                                try:
+                                    _am = re.search(r'/photos?/([0-9a-f]{6,})', url or '')
+                                    _alb = _am.group(1) if _am else ''
+                                except Exception:
+                                    _alb = ''
+                                if _p0 > 1:
+                                    self._log('站内翻页: 起始地址已是第 %d 页，从第 %d 页接着翻（不重复抓）'
+                                              % (_p0, _p0 + 1))
+                                _thin = 0        # 连续「薄页」计数（新增 ≤2 张）
+                                _dead = 0        # 连续「翻不过去」计数
+                                _ok_form = None  # 记住一次就有效的地址形式，后面不再四个都试
+
+                                def _keep(uu):
+                                    """只收本相册的图：地址里明写着别的相册 ID 的（推荐位/广告）直接丢。"""
+                                    if not _alb:
+                                        return True
+                                    mm = re.search(r'/(?:photos2?)/([0-9a-f]{6,})/', uu)
+                                    return (mm.group(1) == _alb) if mm else True
+
+                                for n in range(_p0 + 1, _cap + 1):
                                     if self.stop_flag.is_set():
                                         self._log('已停止')
                                         break
@@ -7716,12 +7783,15 @@ class ScraplingGrabberGUI:
                                     #   ⚠️ v3.1.37：浏览器地址栏实测为「…/2#pics」——带 #pics 片段时
                                     #   前端才会真正加载该页图片；不带片段虽标题变「第 N 页」但图仍是第 1 页。故片段优先。
                                     post_base = base.rstrip('/')
-                                    cands = ['%s/%d#pics' % (post_base, n),   # 该站真实形式（浏览器实测）
-                                             '%s/%d' % (post_base, n),
-                                             '%s%d.html' % (base, n),
-                                             '%s?page=%d' % (post_base, n)]
+                                    _forms = [('path#pics', '%s/%d#pics' % (post_base, n)),   # 该站真实形式（浏览器实测）
+                                              ('path', '%s/%d' % (post_base, n)),
+                                              ('html', '%s%d.html' % (base, n)),
+                                              ('query', '%s?page=%d' % (post_base, n))]
+                                    if _ok_form:
+                                        _forms = [x for x in _forms if x[0] == _ok_form]
                                     added, used = 0, None
-                                    for ci, nxt in enumerate(cands):
+                                    _landed = 0      # 这一页实际停在第几页（0 = 页面没报页码）
+                                    for ci, (_fname, nxt) in enumerate(_forms):
                                         self._log('站内翻页: 第 %d 页 试%d %s' % (n, ci + 1, nxt))
                                         send_cdp(210 + n * 3 + ci, 'Page.navigate', {'url': nxt})
                                         for _w in range(8):
@@ -7731,6 +7801,7 @@ class ScraplingGrabberGUI:
                                         send_cdp(230 + n * 3 + ci, 'Runtime.evaluate', {'expression': 'window.scrollTo(0,document.body.scrollHeight)', 'returnByValue': True})
                                         time.sleep(0.5)
                                         # 页面指纹：区分「这页没换」与「换了页但没图」（v3.1.36）
+                                        pv = {}
                                         try:
                                             pf = send_cdp(265 + n * 3 + ci, 'Runtime.evaluate', {
                                                 'expression': "(function(){return {t:(document.title||'').slice(0,50),"
@@ -7743,19 +7814,54 @@ class ScraplingGrabberGUI:
                                                       % (pv.get('t'), pv.get('n'), pv.get('h'), pv.get('u')))
                                         except Exception:
                                             pass
+                                        # ① 页码自证：地址/标题里的页码必须真的等于 n，否则这个地址是死路
+                                        _landed = (url_page_no(str(pv.get('u') or ''))
+                                                   or title_page_no(str(pv.get('t') or '')))
+                                        if _landed and _landed != n:
+                                            self._log('    ↳ 没翻过去：请求第 %d 页，实际停在第 %d 页 → 换地址形式'
+                                                      % (n, _landed))
+                                            continue
                                         dr2 = send_cdp(250 + n * 3 + ci, 'Runtime.evaluate', {'expression': direct_js, 'returnByValue': True})
                                         new2 = dr2.get('result', {}).get('result', {}).get('value', []) or []
+                                        _skipped = 0
                                         for u in new2:
-                                            if isinstance(u, str) and u not in seen:
-                                                seen.add(u)
-                                                self._cdp_direct_urls.append(u)
-                                                added += 1
+                                            if not isinstance(u, str) or u in seen:
+                                                continue
+                                            # ② 归属校验：别的相册的图（推荐位/广告）不算新增，也不进下载队列
+                                            if not _keep(u):
+                                                _skipped += 1
+                                                continue
+                                            seen.add(u)
+                                            self._cdp_direct_urls.append(u)
+                                            added += 1
+                                        if _skipped:
+                                            self._log('    ↳ 丢弃 %d 个非本相册地址（推荐位/广告）' % _skipped)
                                         if added > 0:
                                             used = nxt
+                                            _ok_form = _ok_form or _fname
                                             break
                                     self._log('  第 %d 页新增 %d 张，累计 %d 张%s'
                                               % (n, added, len(self._cdp_direct_urls),
                                                  ('（用 %s）' % used) if used else ''))
+                                    # ③ 到头判定（三条，任一成立就收手，不再靠「最多页」硬翻）
+                                    if _landed and _landed < n:
+                                        _dead += 1
+                                        if _dead >= 2:
+                                            self._log('连续 %d 页都翻不动（站点只到第 %d 页）→ 本帖到头，停止站内翻页'
+                                                      % (_dead, _landed))
+                                            break
+                                        continue
+                                    _dead = 0
+                                    if added == 0 and _landed == n:
+                                        self._log('  第 %d 页已确认到达但没有新图 → 本帖到头，停止站内翻页' % n)
+                                        break
+                                    if added <= 2:
+                                        _thin += 1
+                                        if _thin >= 2:
+                                            self._log('连续 %d 页每页新增 ≤2 张 → 判定已到本帖末页，停止站内翻页' % _thin)
+                                            break
+                                    else:
+                                        _thin = 0
                                     if added == 0:
                                         # 所有常见形式都试过仍无新增 —— 改用页面上真实的翻页链接/滚动加载
                                         self._log('站内翻页: 第 %d 页各形式均无新增，改为从页面找翻页入口' % n)
