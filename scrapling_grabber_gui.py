@@ -308,11 +308,17 @@ def strip_pkcs7(data):
     return data
 
 
+POST_PAGE_HARD_CAP = 200   # 「最多页」填 0（不限）时，帖内翻页的兜底上限
+
 def station_page_cap(max_pages, page_end):
     """算「站内翻页」的上限：页码终止页填了就跟「最多页」取小，留空则只受「最多页」控制。
 
     v3.1.15 起「页码」不只管列表页，也当站内翻页（/2.html、/3.html…）的上限 ——
     不然用户填 1-4、程序却按「最多页」100 一路翻，看着就是"页码没生效"。
+
+    v3.1.45：「最多页」填 0 在列表页表示「翻到站尾」，这里必须同口径 ——
+    以前直接把 0 原样返回，`_cap < 2` 成立，于是每个相册都被判定成「没有第 2 页」，
+    表现就是「完全不会翻页、每个帖子只抓首屏那 24 张」。
     """
     try:
         mp = int(max_pages)
@@ -322,6 +328,8 @@ def station_page_cap(max_pages, page_end):
         pe = int(page_end)
     except Exception:
         pe = 0
+    if mp <= 0:
+        mp = POST_PAGE_HARD_CAP          # 0 = 不限，用兜底上限
     return mp if pe <= 0 else min(pe, mp)
 
 
@@ -642,7 +650,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v3.1.43'
+APP_VERSION = 'v3.1.45'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -4129,7 +4137,10 @@ class ScraplingGrabberGUI:
         ttk.Checkbutton(adv_a, text='自动翻页抓全部', variable=self.auto_page_var).pack(side='left', padx=(18, 0))
         ttk.Label(adv_a, text='最多页:').pack(side='left', padx=(20, 4))
         self.auto_page_max_var = tk.IntVar(value=100)
-        ttk.Spinbox(adv_a, from_=2, to=999, textvariable=self.auto_page_max_var, width=5).pack(side='left')
+        # v3.1.44：改成以站点分页器为准，这里只是上限；填 0 = 按站点真实页数翻（不设上限）
+        ttk.Spinbox(adv_a, from_=0, to=9999, textvariable=self.auto_page_max_var,
+                    width=5).pack(side='left')
+        ttk.Label(adv_a, text='0=按站点实际页数', foreground='#888').pack(side='left', padx=(6, 0))
         # B 行：AI 选项（开关一排）
         adv_b = ttk.Frame(adv_frame)
         adv_b.pack(fill='x', padx=(10, 10), pady=(10, 0))
@@ -7687,10 +7698,13 @@ class ScraplingGrabberGUI:
                                 _pend = self._page_range_values()[1]
                                 _cap = station_page_cap(_maxp, _pend)
                                 if _cap < 2:
-                                    self._log('站内翻页: 「页码」终止页为 %d，不做站内翻页' % _pend)
+                                    self._log('站内翻页: 上限为 %d 页（页码终止=%d、最多页=%d），本帖只抓第 1 页'
+                                              % (_cap, _pend, _maxp))
                                 elif _pend > 0:
                                     self._log('站内翻页: 第 2-%d 页（页码终止 %d 与最多页 %d 取小）'
                                               % (_cap, _pend, _maxp))
+                                elif _maxp <= 0:
+                                    self._log('站内翻页: 最多页不限 → 逐页翻到没有新图为止（兜底上限 %d 页）' % _cap)
                                 else:
                                     self._log('站内翻页: 第 2-%d 页（页码终止留空，只受「最多页」控制）' % _cap)
                                 for n in range(2, _cap + 1):
@@ -8924,26 +8938,46 @@ class ScraplingGrabberGUI:
             path0 = sp0.path or ''
             cur_dir = station_page_base(path0)
             # 找「自身分页」链接，取最大页码
+            # v3.1.44：先用统一分页探针（认路径式 /photos/<id>/2），
+            # 原来只认 /N.html，xchina 新版是路径式，永远探不到 → 站内翻页形同关闭
             maxp = 0
-            pat = re.compile(re.escape(cur_dir) + r'(\d+)\.html$')
+            style = 'html'
+            html0 = getattr(page, 'html_content', '') or ''
             try:
-                for a in page.css('a'):
-                    href = a.attrib.get('href', '') or ''
-                    if not href:
-                        continue
-                    sub = urlparse(urljoin(base_url, href))
-                    if sub.netloc.replace('www.', '') != sp0.netloc.replace('www.', ''):
-                        continue
-                    m = pat.match(sub.path)
-                    if m:
-                        try:
-                            maxp = max(maxp, int(m.group(1)))
-                        except Exception:
-                            pass
+                _b, _c, _mx = _site_rules.pager_state(html0, base_url)
+                if _mx >= 2 and _b:
+                    maxp, cur_dir, style = _mx, _b, 'path'
+                    self._log('  分页探针: 本帖 %d 页（路径式 %s/N）' % (maxp, _b))
             except Exception:
                 pass
             if maxp < 2:
+                pat = re.compile(re.escape(cur_dir) + r'(\d+)\.html$')
+                try:
+                    for a in page.css('a'):
+                        href = a.attrib.get('href', '') or ''
+                        if not href:
+                            continue
+                        sub = urlparse(urljoin(base_url, href))
+                        if sub.netloc.replace('www.', '') != sp0.netloc.replace('www.', ''):
+                            continue
+                        m = pat.match(sub.path)
+                        if m:
+                            try:
+                                maxp = max(maxp, int(m.group(1)))
+                            except Exception:
+                                pass
+                except Exception:
+                    pass
+                if maxp >= 2:
+                    style = 'html'
+            if maxp < 2:
                 return img_urls
+
+            def _page_url(n):
+                """第 n 页的地址：路径式 <base>/n，旧站 <dir>n.html"""
+                if style == 'path':
+                    return '%s://%s%s/%d' % (sp0.scheme, sp0.netloc, cur_dir.rstrip('/'), n)
+                return '%s://%s%s%d.html' % (sp0.scheme, sp0.netloc, cur_dir, n)
             # 确认本页还有后续页，此时才提示开关状态，免得用户以为抓全了
             if not (getattr(self, 'auto_page_var', None) and self.auto_page_var.get()):
                 self._log('  本页还有 %d 页（共 %d 页），站内翻页未启用（高级选项 → 自动翻页抓全部）'
@@ -8953,10 +8987,23 @@ class ScraplingGrabberGUI:
                 limit = int(self.auto_page_max_var.get())
             except Exception:
                 limit = 100
+            # v3.1.44：「最多页」填 0 = 按站点分页器的真实页数翻（原来 100 是硬顶，超长帖会被截断）
+            if limit <= 0:
+                limit = 9999
             # 「页码」终止页同样当站内翻页上限（v3.1.15，与 CDP 模式一个口径）
             limit = station_page_cap(limit, self._page_range_values()[1])
+            real_pages = maxp
             maxp = min(maxp, max(limit, 2))
-            self._log('  站内翻页: 本帖共 %d 页，继续抓第 2-%d 页...' % (maxp, maxp))
+            if maxp < real_pages:
+                self._log('  站内翻页: 本帖共 %d 页，「最多页」限到 %d 页（第 %d 页起不抓）'
+                          % (real_pages, maxp, maxp + 1))
+            else:
+                self._log('  站内翻页: 本帖共 %d 页，继续抓第 2-%d 页...' % (maxp, maxp))
+            # 本相册编号：后面每页都拿它校验，防止「翻出本相册」而抓到列表页/推荐位的图
+            try:
+                _album0 = (_site_rules.album_info(html0, base_url) or {}).get('album') or ''
+            except Exception:
+                _album0 = ''
             streams_all = list(self._page_stream_urls)   # 子页里的 m3u8 也要收上（v3.1.15）
             seen = set(img_urls)
             ordered = list(img_urls)      # 保留下载顺序（第 1 页在前，后续页按序追加）
@@ -8966,10 +9013,31 @@ class ScraplingGrabberGUI:
                 if self.stop_flag.is_set():
                     self._log('  已停止')
                     break
-                nxt = '%s://%s%s%d.html' % (sp0.scheme, sp0.netloc, cur_dir, n)
+                nxt = _page_url(n)
                 try:
                     sub_html, sub_page = self._fetch_page(nxt, timeout)
+                    # ① 错误页：站点对越界页码返回「页面不存在」，这种页里那几张图是推荐位，不是本帖内容
+                    _t = ''
+                    try:
+                        _te = sub_page.css('title')
+                        _t = (_te[0].text or '') if _te else ''
+                    except Exception:
+                        _t = ''
+                    if '页面不存在' in _t or ('404' in _t and '不存在' in _t):
+                        self._log('  第 %d 页返回「%s」，本帖没有这一页，停止站内翻页'
+                                  % (n, (_t or '').strip()[:20]))
+                        break
                     sub_imgs = self._extract_images_from_page(sub_page, nxt, sub_html)
+                    # ② 相册校验：子页预览图必须属于本相册，否则说明翻到了列表/推荐区
+                    if _album0:
+                        try:
+                            _sub_albums = set(re.findall(r'/(?:photos2?)/([0-9a-f]{6,})/', sub_html))
+                            if _sub_albums and _album0 not in _sub_albums:
+                                self._log('  第 %d 页内容不属于本相册（%s），判定越界，停止站内翻页'
+                                          % (n, ','.join(sorted(_sub_albums))[:24]))
+                                break
+                        except Exception:
+                            pass
                     streams_all.extend(self._page_stream_urls)   # 子页里的 m3u8 也收上
                 except Exception as e:
                     self._log('  第 %d 页抓取失败: %s' % (n, str(e)[:100]))
@@ -8979,13 +9047,15 @@ class ScraplingGrabberGUI:
                     seen.add(u)
                     ordered.append(u)
                 added_total += len(new)
-                self._log('  第 %d 页新增 %d 张（累计 %d 张）' % (n, len(new), len(ordered)))
-                if new:
+                self._log('  第 %d/%d 页新增 %d 张（累计 %d 张）' % (n, maxp, len(new), len(ordered)))
+                # ③ v3.1.44：正常一页是几十张，连续 2 页只剩零星 ≤2 张 = 已经越过本帖的真实页数
+                if len(new) >= 3:
                     empty_rounds = 0
                 else:
                     empty_rounds += 1
                     if empty_rounds >= 2:
-                        self._log('  连续 %d 页没有新图，停止站内翻页' % empty_rounds)
+                        self._log('  连续 %d 页每页只捞到 ≤2 张新图，判定已越过本帖末页，停止站内翻页'
+                                  % empty_rounds)
                         break
             if added_total:
                 self._log('  站内翻页完成: 新增 %d 张，合计 %d 张' % (added_total, len(ordered)))
@@ -9221,10 +9291,50 @@ class ScraplingGrabberGUI:
             self._log('    未装 ffmpeg，已存为 .ts（PotPlayer/VLC 可直接播；装了 ffmpeg 会自动转 mp4）')
         return out_ts
 
+    def _guess_next_list_url(self, cur_url, page_num):
+        """抓不到列表页时，按站点分页形态猜下一页地址（?page=N / 路径式 /N）。
+
+        只在「重试 3 次都失败」时用：有 rel=next 时永远走不到这里。
+        猜错也不算灾难 —— 下一页会照常失败，再走一次推导就会终止。
+        """
+        try:
+            from urllib.parse import urlsplit, urlunsplit
+            sp = urlsplit(cur_url)
+            q = sp.query or ''
+            if re.search(r'[?&]page=\d+', q):
+                nq = re.sub(r'([?&]page=)\d+', lambda m: m.group(1) + str(page_num + 1), q)
+                return urlunsplit((sp.scheme, sp.netloc, sp.path, nq, ''))
+            base, _cur, _mx = _site_rules.pager_state('', cur_url)
+            if base:
+                if re.search(re.escape(base) + r'/\d+/?$', sp.path):
+                    np = re.sub(r'\d+/?$', str(page_num + 1), sp.path)
+                else:
+                    np = base.rstrip('/') + '/%d' % (page_num + 1)
+                return urlunsplit((sp.scheme, sp.netloc, np, q, ''))
+        except Exception:
+            pass
+        return None
+
     def _crawl_whole_site(self, url, save_dir, max_threads, timeout, post_range, min_size):
         """全站抓取：列表页翻页+进详情页抓取"""
         from urllib.parse import urlparse
         domain = urlparse(url).netloc.replace('www.', '')
+
+        # ===== v3.1.45：起始网址本身是「相册详情页」时不能当列表页翻 =====
+        # 详情页底部有它自己的分页器（相册第 2/3 页），按列表逻辑会把 /2、/3 当成
+        # 「下一批帖子」，既重复下载又把同一相册拆成好几个目录。
+        # 正确做法：当单帖处理，让「站内翻页」去翻它自己的页。
+        try:
+            _det = ''
+            if _site_rules is not None and _site_rules.site_of(url):
+                # album_info 在 html 为空时会提前返回，这里给个占位串，只为从 URL 取相册 ID
+                _det = (_site_rules.album_info('<html></html>', url) or {}).get('album') or ''
+            if _det:
+                self._log('起始网址是相册详情页（相册 %s）→ 按单帖处理，帖内多页交给「站内翻页」' % _det)
+                self._crawl_single_page(url, save_dir, max_threads, timeout, min_size, task_id=None)
+                return
+        except Exception:
+            pass
 
         # 范围：与 _crawl_worker 同一口径（两个框 → 起始/终止 帖子序号）
         range_start, range_end = self._post_range_values()
@@ -9236,7 +9346,16 @@ class ScraplingGrabberGUI:
 
         # 页码范围（v3.1.14：两个框 = 起始 / 终止 列表页码；终止留空 = 不限）
         page_start, page_end = self._page_range_values()
-        max_pages = page_end if page_end > 0 else 50   # 不限时沿用旧的 50 页硬上限
+        # v3.1.44：没填「页码」终止时改由高级选项的「最多页」控制（填 0 = 翻到站尾），
+        # 不再写死 50 —— 之前界面写 100、实际只翻 50，两个口径对不上，用户以为 100 生效了
+        if page_end > 0:
+            max_pages = page_end
+        else:
+            try:
+                _ui_cap = int(self.auto_page_max_var.get())
+            except Exception:
+                _ui_cap = 100
+            max_pages = 9999 if _ui_cap <= 0 else max(_ui_cap, 1)
         if page_start > max_pages:
             max_pages = page_start   # 起始页比上限还大时，至少得翻到起始页
         if page_end > 0:
@@ -9245,6 +9364,15 @@ class ScraplingGrabberGUI:
             self._log('页码: 从第%d页开始，翻到底（最多%d页）' % (page_start, max_pages))
         else:
             self._log('页码: 不限（自动翻到底，最多%d页）' % max_pages)
+
+        # v3.1.44：增量追平判定用的「已完成帖子集合」（与后面增量扫描同一口径，只读一次）
+        _inc_on = bool(getattr(self, 'incremental_var', None) and self.incremental_var.get()
+                       and not (getattr(self, 'force_rescan_var', None) and self.force_rescan_var.get()))
+        _done_urls = self._load_progress(save_dir) if _inc_on else set()
+        if _done_urls:
+            self._log('增量追平已启用：库内已有 %d 个完成记录' % len(_done_urls))
+        _stale_pages = 0     # 连续「整页都是已抓过」的页数
+        _total_pages = 0     # 站点分页器给出的总页数（0 = 未探到）
 
         while current_url and page_num <= max_pages:
             if self.stop_flag.is_set():
@@ -9256,12 +9384,31 @@ class ScraplingGrabberGUI:
                 self._log('已收集到 %d 个帖子，停止翻页' % len(all_post_links))
                 break
 
-            self._log('正在分析第 %d 页: %s' % (page_num, current_url))
-            try:
-                # 列表页的翻页交给下面的外层循环（它才认「页码」），本层不再重复翻
-                html, page = self._fetch_page(current_url, timeout, page_follow=False)
-            except Exception as e:
-                self._log('第 %d 页抓取失败: %s' % (page_num, e))
+            _tot = ('/%d' % _total_pages) if _total_pages else ''
+            self._log('正在分析第 %d%s 页: %s' % (page_num, _tot, current_url))
+            html = page = None
+            _last_err = None
+            # v3.1.44：单页失败不再整轮终止 —— 换出口重试 3 次（多数是节点抖动/临时封禁）
+            for _attempt in range(1, 4):
+                try:
+                    # 列表页的翻页交给下面的外层循环（它才认「页码」），本层不再重复翻
+                    html, page = self._fetch_page(current_url, timeout, page_follow=False)
+                    break
+                except Exception as e:
+                    _last_err = e
+                    self._log('  第 %d 页第 %d 次抓取失败: %s' % (page_num, _attempt, str(e)[:100]))
+                    if _attempt < 3:
+                        time.sleep(1.5 * _attempt)
+                        self._log('  换出口重试（%d/3）...' % (_attempt + 1))
+            if page is None:
+                self._log('第 %d 页连续 3 次抓取失败: %s' % (page_num, str(_last_err)[:90]))
+                _guess = self._guess_next_list_url(current_url, page_num)
+                if _guess:
+                    self._log('  按分页规律跳下一页: %s' % _guess)
+                    current_url = _guess
+                    page_num += 1
+                    continue
+                self._log('  无法推导下一页地址，停止翻页')
                 break
 
             post_links = self._extract_post_links(page, current_url, html)
@@ -9321,6 +9468,40 @@ class ScraplingGrabberGUI:
                 self._log('  第%d页在页码范围之前，只翻过不收集' % page_num)
             else:
                 all_post_links.extend(post_links)
+
+            # ===== v3.1.44：探总页数（只做一次）=====
+            # 打开第一页就能从分页器看到共几页，没必要拿「最多页」瞎猜——
+            # 站点说 12 页就翻 12 页，站点说 4 页就只翻 4 页。
+            if not _total_pages:
+                try:
+                    _pb, _pc, _pmx = _site_rules.pager_state(html, current_url)
+                    if _pmx >= 2:
+                        _total_pages = _pmx
+                        self._log('  站点分页器显示共 %d 页' % _total_pages)
+                        if _total_pages < max_pages:
+                            _old_cap = max_pages
+                            max_pages = _total_pages
+                            self._log('  按站点实际页数收敛：最多翻到第 %d 页（原上限 %d）'
+                                      % (max_pages, _old_cap))
+                except Exception:
+                    pass
+
+            # ===== v3.1.44：增量追平即停 =====
+            # 一整页都是早就抓过的帖子 → 已经追到历史内容，再往后全是旧的，没必要翻
+            if _done_urls and post_links:
+                _fresh = [x for x in post_links if x not in _done_urls]
+                if not _fresh:
+                    _stale_pages += 1
+                    self._log('  第 %d 页 %d 个帖子全都抓过（连续 %d 页）'
+                              % (page_num, len(post_links), _stale_pages))
+                    if _stale_pages >= 2:
+                        self._log('连续 %d 页全是已抓过的帖子 → 已追平最新，停止翻页（第 %d 页）'
+                                  % (_stale_pages, page_num))
+                        break
+                else:
+                    if _stale_pages:
+                        self._log('  本页有 %d 个新帖子，追平计数归零' % len(_fresh))
+                    _stale_pages = 0
 
             # 提取下一页链接
             next_url = self._extract_next_page(page, current_url)

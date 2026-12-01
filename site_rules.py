@@ -69,6 +69,10 @@ _RE_PATH_PAGER = re.compile(
     r'^(?P<base>/(?:photos/(?:new|tag/[^/]+)|photo-series/[0-9a-f]+|videos/(?:new|[^/]+)|'
     r'video-series/\d+|video-category/[^/]+))/(?P<n>\d+)/?$', re.I)
 
+# 分页器解析：<a href=...>文本</a>，只认文本是纯数字的（1 2 3 4 下一页）
+_RE_A_TAG = re.compile(r'<a\b[^>]*?href\s*=\s*["\']([^"\']+)["\'][^>]*>(.*?)</a\s*>', re.I | re.S)
+_RE_TAG_STRIP = re.compile(r'<[^>]+>')
+
 MAX_PHOTOS = 2000      # 单个相册最多推导张数（防脏数据炸内存）
 MAX_VIDEOS = 200
 
@@ -223,6 +227,83 @@ def next_page_url(page_html, url=''):
         if n == cur + 1:
             return urljoin(url, '%s/%d' % (base, n))
     return None
+
+
+def pager_state(page_html, url='', strict=True):
+    """统一分页探针：返回 (base_path, cur_page, max_page)。
+
+    一次调用同时解决三件事，GUI 的「列表翻页」和「帖内分页」共用，免得两套正则漂移：
+      · cur_page  当前在第几页（?page=N / 路径式 /N / /N.html 三种形态都认）
+      · max_page  分页器里出现过的最大页码（0 = 页面没给分页器）
+      · base_path 去掉页码后的路径前缀，用于拼「第 N 页」地址
+
+    strict=True（默认）时只统计**链接文字是 1~4 位纯数字**的链接 —— 分页器长这样：
+        [加载所有缩略图] [1] [2] [3] [4] [下一页]
+    这一条是必须的：页面上到处都有形如 /photos/<id>/43 的链接（推荐位、标签、计数），
+    全页扫 href 会把 4 页的相册探成 43 页，然后一页页翻出站点的推荐/广告图。
+
+    注意 max_page 必须取「最大值」而不是数链接个数：分页条通常只渲染首页/末页/当前页附近几页，
+    数个数会把 12 页的列表误判成 5 页。
+    """
+    if not page_html:
+        return '', 1, 0
+    try:
+        sp = urlsplit(url or '')
+        path = sp.path or ''
+    except Exception:
+        return '', 1, 0
+    cur = 1
+    base = path.rstrip('/')
+    try:
+        m = re.search(r'[?&]page=(\d+)', sp.query or '', re.I)
+        if m:
+            cur = int(m.group(1))
+    except Exception:
+        pass
+    # 站点专属的路径式分页（xchina 等）优先
+    m = _RE_PATH_PAGER.match(path)
+    if m:
+        base, cur = m.group('base'), int(m.group('n'))
+    else:
+        # 通用兜底：/xxx/2 或 /xxx/2.html
+        m = re.match(r'^(?P<base>.*?)/(?P<n>\d{1,4})(?:\.html)?/?$', path)
+        if m and m.group('base'):
+            base, cur = m.group('base'), int(m.group('n'))
+    # 扫分页器里的所有页码
+    nums = set()
+    try:
+        for href, inner in _RE_A_TAG.findall(page_html):
+            h = _html.unescape(href).strip()
+            if strict:
+                # 链接文字必须是纯数字，才算「页码按钮」
+                text = _html.unescape(_RE_TAG_STRIP.sub('', inner)).strip()
+                text = text.replace(',', '')
+                if not re.fullmatch(r'\d{1,4}', text):
+                    continue
+                n = int(text)
+                if n and (re.search(r'[?&]page=%d(?:[&#]|$)' % n, h, re.I)
+                          or (base and re.match(re.escape(base) + r'/%d/?(?:[?#]|$)' % n, h))
+                          or (base and re.match(re.escape(base) + r'/%d\.html' % n, h))):
+                    nums.add(n)
+                continue
+            for pat in (r'[?&]page=(\d+)', r'[?&](?:paged|p)=(\d+)'):
+                mm = re.search(pat, h, re.I)
+                if mm:
+                    nums.add(int(mm.group(1)))
+            if base:
+                for pat in (re.escape(base) + r'/(\d{1,4})/?(?:[?#"\']|$)',
+                            re.escape(base) + r'/(\d{1,4})\.html'):
+                    mm = re.search(pat, h)
+                    if mm:
+                        nums.add(int(mm.group(1)))
+    except Exception:
+        pass
+    nums.discard(0)
+    maxp = max(nums) if nums else 0
+    if strict and maxp == 0:
+        # 严格模式没探到（老站分页器不是数字按钮），退回宽松模式再来一次
+        return pager_state(page_html, url, strict=False)
+    return base, cur, maxp
 
 
 def describe():
