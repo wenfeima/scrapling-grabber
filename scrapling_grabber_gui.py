@@ -30,6 +30,21 @@ except ImportError:                      # 源码直跑、运行库还没进 pat
             except ImportError:
                 _wbrt = None
 
+# ===== 站点规则库（同目录 site_rules.py）：把「站点专属推导」独立出来 =====
+# 通用规则只能拿页面里写出来的东西；像 xchina01 这种「只渲染 24 张、剩下靠命名规律」
+# 的站，需要站点专属补全。导入失败不影响主流程（退化为原行为）。
+try:
+    import site_rules as _site_rules
+except ImportError:
+    _site_rules = None
+    try:
+        _sr_dir = os.path.dirname(os.path.abspath(sys.argv[0] if getattr(sys, 'frozen', False) else __file__))
+        if _sr_dir and _sr_dir not in sys.path:
+            sys.path.append(_sr_dir)
+        import site_rules as _site_rules
+    except ImportError:
+        _site_rules = None
+
 # 禁用 SSL 验证
 SSL_CTX = ssl.create_default_context()
 SSL_CTX.check_hostname = False
@@ -37,7 +52,7 @@ SSL_CTX.verify_mode = ssl.CERT_NONE
 
 # 浏览器请求头
 BROWSER_HEADERS = {
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
     'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
     'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
     'Accept-Encoding': 'gzip, deflate, br',
@@ -431,6 +446,26 @@ class HttpSessions:
 
     @staticmethod
     def _build(use_env_proxy):
+        # ===== 优先 curl_cffi（Chrome TLS 指纹）=====
+        # 2026-12 起 xchina01 这类站整站套 Cloudflare 托管挑战：python-requests 的
+        # TLS 指纹（JA3）不是浏览器，连首页都直接 403 "Just a moment..."，
+        # 而 curl_cffi 走 chrome 指纹 + HTTP/2 就能正常 200（实测同 IP 同 UA 对比）。
+        # 代理语义保持原样：直连通道不读环境变量/注册表代理，代理通道照旧读。
+        try:
+            from curl_cffi import requests as _cr
+            s = _cr.Session(impersonate='chrome')
+            try:
+                s.trust_env = bool(use_env_proxy)
+            except Exception:
+                pass
+            if not use_env_proxy:
+                try:
+                    s.proxies = {}
+                except Exception:
+                    pass
+            return s
+        except ImportError:
+            pass
         import requests
         s = requests.Session()
         s.trust_env = bool(use_env_proxy)
@@ -453,27 +488,152 @@ class HttpSessions:
         cls._preferred = bool(use_env_proxy)
 
 
+class PoolSessions:
+    """代理池专用会话缓存：一个本地端口 = 一个出口 IP。
+
+    必须独立于 HttpSessions：同一 port 复用同一会话才能保持 TLS/HTTP2 连接，
+    换端口才是真正的换出口 IP。
+    """
+    _lock = threading.Lock()
+    _sessions = {}
+
+    @classmethod
+    def get(cls, port):
+        with cls._lock:
+            s = cls._sessions.get(port)
+            if s is not None:
+                return s
+            purl = 'socks5h://127.0.0.1:%d' % port
+            try:
+                from curl_cffi import requests as _cr
+                s = _cr.Session(impersonate='chrome')
+                s.trust_env = False
+                s.proxies = {'http': purl, 'https': purl}
+            except ImportError:
+                import requests
+                s = requests.Session()
+                s.trust_env = False
+                s.proxies = {'http': purl, 'https': purl}
+            cls._sessions[port] = s
+            return s
+
+    @classmethod
+    def clear(cls):
+        with cls._lock:
+            cls._sessions.clear()
+
+
+def _pool_get(url, hdrs, timeout, tries=4):
+    """走出口 IP 池；池没就绪返回 None，由调用方回落原通道。"""
+    try:
+        import proxy_pool
+    except ImportError:
+        return None
+    pool = proxy_pool.peek_pool()
+    if pool is None or not pool.alive:
+        return None
+
+    tried = set()
+    for _ in range(tries):
+        port = pool.pick()
+        if not port or port in tried:
+            return None
+        tried.add(port)
+        sess = PoolSessions.get(port)
+        req = dict(hdrs)
+        if type(sess).__module__.startswith('curl_cffi'):
+            req.pop('User-Agent', None)
+            req.pop('Accept-Encoding', None)
+        try:
+            # 池里的节点是共享机场，长等待没意义：卡住就换下一个出口
+            _to = min(timeout, 12)
+            try:
+                r = sess.get(url, headers=req, timeout=(8, _to), verify=False)
+            except TypeError:
+                r = sess.get(url, headers=req, timeout=_to, verify=False)
+        except Exception as e:
+            pool.report(port, False, '%s' % type(e).__name__)
+            continue
+
+        ctype = (r.headers.get('content-type') or '').lower()
+        if 'html' in ctype and proxy_pool.looks_denied(r.text[:6000]):
+            pool.report(port, False, 'IP 被封')
+            continue
+        if r.status_code in (403, 407, 429):
+            pool.report(port, False, 'HTTP %s' % r.status_code)
+            continue
+        pool.report(port, True)
+        return r
+    return None
+
+
+def _maybe_bootstrap_pool(resp):
+    """响应像「IP 被封」时，后台把节点拉成 IP 池，下一次请求就能用上。"""
+    try:
+        import proxy_pool
+    except ImportError:
+        return
+    try:
+        hit = resp is not None and resp.status_code in (403, 429)
+        if not hit and resp is not None:
+            ctype = (resp.headers.get('content-type') or '').lower()
+            if 'html' in ctype:
+                hit = proxy_pool.looks_denied(resp.text[:6000])
+        if hit:
+            proxy_pool.bootstrap_async()
+    except Exception:
+        pass
+
+
 def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=True):
-    """带代理容错 + 会话复用的 GET，返回 requests.Response。
+    """带代理容错 + 会话复用的 GET，返回 requests/curl_cffi 的 Response。
 
     顺序：先直连（避开注册表里的失效代理）→ 直连网络层失败再退回系统代理
     （用户挂着可用代理访问受限站点时仍然能下）。两条都失败时抛出最后一次异常。
+    会话优先 curl_cffi（Chrome TLS 指纹，能过 Cloudflare 的托管挑战）。
     """
     import requests
     hdrs = dict(BROWSER_HEADERS if headers is None else headers)
     if referer:
         hdrs.setdefault('Referer', referer)
+    # ⓪ 出口 IP 池优先：站点按 IP 硬封时，换一个本地端口就是换一个出口 IP
+    _pooled = _pool_get(url, hdrs, timeout)
+    if _pooled is not None:
+        return _pooled
+
     modes = HttpSessions.order() if allow_proxy_fallback else (False,)
+    # 网络层异常：requests 与 curl_cffi 的都要接住，否则换通道的逻辑失效
+    net_errs = [requests.exceptions.ProxyError, requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout, requests.exceptions.SSLError]
+    try:
+        from curl_cffi.requests import errors as _cerr
+        for _n in ('ProxyError', 'ConnectionError', 'Timeout', 'RequestsError'):
+            _t = getattr(_cerr, _n, None)
+            if isinstance(_t, type) and _t not in net_errs:
+                net_errs.append(_t)
+    except Exception:
+        pass
+    net_errs = tuple(net_errs)
     last_exc = None
     for use_env_proxy in modes:
         sess = HttpSessions.get(use_env_proxy)
+        req_hdrs = dict(hdrs)
+        # curl_cffi 走的是「整包指纹」（TLS/JA3 + HTTP2 设置 + UA），UA 必须和指纹同代。
+        # 自己塞一个旧 UA（Chrome/120 配 Chrome/152 指纹）Cloudflare 直接判 403，
+        # 所以交给库自己填 UA / Accept-Encoding，调用方的其它头（Referer 等）照旧保留。
+        if type(sess).__module__.startswith('curl_cffi'):
+            req_hdrs.pop('User-Agent', None)
+            req_hdrs.pop('Accept-Encoding', None)
         try:
             # (连接超时, 读取超时)：连接阶段短一些，直连不通能快速切到代理通道
-            resp = sess.get(url, headers=hdrs, timeout=(10, timeout), verify=False)
+            try:
+                resp = sess.get(url, headers=req_hdrs, timeout=(10, timeout), verify=False)
+            except TypeError:          # 少数后端不接受元组超时
+                resp = sess.get(url, headers=req_hdrs, timeout=timeout, verify=False)
             HttpSessions.mark(use_env_proxy)
+            _maybe_bootstrap_pool(resp)
             return resp
-        except (requests.exceptions.ProxyError, requests.exceptions.ConnectionError,
-                requests.exceptions.Timeout, requests.exceptions.SSLError) as e:
+        except net_errs as e:
             last_exc = e
             continue
     raise last_exc
@@ -482,7 +642,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v3.1.40'
+APP_VERSION = 'v3.1.43'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -757,12 +917,18 @@ def safe_filename(name):
 
 
 def download_image(url, save_path, timeout=15):
-    """下载单张图片（直连优先，避开系统里的失效代理）"""
+    """下载单张图片（直连优先，避开系统里的失效代理）
+
+    注意：像 xchina 这种 CDN 对「不存在的原图编号」会回 **200 + 一小段 HTML**，
+    只看状态码会把网页存成 .jpg，所以这里也要验文件头。
+    """
     try:
         resp = http_get(url, headers=IMAGE_HEADERS, timeout=timeout)
         if resp.status_code != 200:
             return None
         data = resp.content
+        if not looks_like_media(data):
+            return None
         with open(save_path, 'wb') as f:
             f.write(data)
         return len(data)
@@ -952,6 +1118,14 @@ class ScraplingGrabberGUI:
             self._log('Scrapling 版本: %s' % getattr(scrapling, '__version__', '未知'))
         except Exception:
             self._log('Scrapling 版本: 未安装')
+
+        # IP 池：把池的状态打进日志面板。平时不启动，只有站点按 IP 封禁时才自动拉起，
+        # 用户不需要做任何配置（节点直接读本机 v2rayN 的节点库）
+        try:
+            import proxy_pool
+            proxy_pool.set_log_sink(self._log)
+        except Exception:
+            pass
 
     # ===== 界面主题 =====
     def _setup_theme(self):
@@ -3726,6 +3900,13 @@ class ScraplingGrabberGUI:
         # 不再按进程名无差别 taskkill llama-server.exe（避免误杀外来进程）。
         # 本程序只终止自己拉起的 self.ai_proc，见上方 ai_proc.kill()。
 
+        # 收掉 IP 池里的 xray 子进程，别留孤儿占端口
+        try:
+            import proxy_pool
+            proxy_pool.reset_pool()
+        except Exception:
+            pass
+
     def _create_widgets(self):
         """创建界面控件（按照web-grabber布局）"""
         # 主容器
@@ -4028,7 +4209,7 @@ class ScraplingGrabberGUI:
         adv_e = ttk.Frame(adv_frame)
         adv_e.pack(fill='x', padx=(10, 10), pady=(8, 0))
         ttk.Label(adv_e, text='过滤黑名单:').pack(side='left')
-        self._bl_drop = tk.Label(adv_e, text='  把不想再抓的图拖到这里  ',
+        self._bl_drop = tk.Label(adv_e, text='  把不想再抓的图 / 图片链接拖到这里  ',
                                  relief='groove', bd=1, padx=6, pady=3,
                                  foreground='#c0392b' if self.dnd_ok else '#888888')
         self._bl_drop.pack(side='left', padx=(6, 8))
@@ -5144,10 +5325,30 @@ class ScraplingGrabberGUI:
     def _core_update_worker(self, src):
         """后台线程：调用运行库执行一键更新，完成后启动新版并退出旧实例"""
         import os
+        import glob as _glob
         base = os.path.dirname(src)
         exe_name = '%s_GUI_%s' % (APP_NAME, APP_VERSION)
-        # 优先用已验证过的构建解释器（Python310），保证打包环境稳定可复现
-        prefer = [r'C:\Users\wenfeima\AppData\Local\Programs\Python\Python310\python.exe']
+        # 优先用已验证过的构建解释器。**不能只写死一个人的绝对路径**：
+        # 程序拷到别的机器上（用户名不同、盘符不同）那一行必然失效，
+        # 于是「一键更新」第一步就死在 find_python。这里先按本机实际
+        # 安装位置探测（版本号从大到小），最后再兜底原来那个 3.10 路径。
+        prefer = []
+        _pats = (os.path.join(os.environ.get('LOCALAPPDATA', ''),
+                              'Programs', 'Python', 'Python3*'),
+                 r'C:\Python3*', r'D:\Python3*', r'E:\Python3*', r'F:\Python3*')
+        for _pat in _pats:
+            try:
+                for _d in sorted(_glob.glob(_pat), reverse=True):
+                    _exe = os.path.join(_d, 'python.exe')
+                    if os.path.isfile(_exe) and _exe not in prefer:
+                        prefer.append(_exe)
+            except Exception:
+                pass
+        for _p in (r'C:\Users\wenfeima\AppData\Local\Programs\Python\Python310\python.exe',
+                   r'C:\Python310\python.exe', r'C:\Python311\python.exe',
+                   r'C:\Python312\python.exe'):
+            if os.path.isfile(_p) and _p not in prefer:
+                prefer.append(_p)
 
         def upd(text):
             self.root.after(0, lambda: self.core_update_status_var.set(text))
@@ -6701,7 +6902,7 @@ class ScraplingGrabberGUI:
             else:
                 self._bl_info.configure(
                     text='（未设置）' if not getattr(self, 'dnd_ok', False)
-                    else '拖图进来即可永久过滤相同内容')
+                    else '拖图或图片链接进来即可永久过滤')
 
     def _bl_add_paths(self, paths):
         """把若干文件加入黑名单。返回成功数。"""
@@ -6714,13 +6915,14 @@ class ScraplingGrabberGUI:
                 self._log('黑名单添加失败 %s: %s' % (os.path.basename(p), err))
             else:
                 ok += 1
-                self._log('黑名单 +1: %s  (内容指纹 %s) —— 相同内容的图以后一律跳过'
-                          % (os.path.basename(p), digest[:10]))
+                self._log('黑名单 +1: %s  (内容指纹 %s) —— %s'
+                          % (os.path.basename(p), digest[:10],
+                             getattr(self, '_bl_last_note', '相同内容的图以后一律跳过')))
         self._bl_refresh()
         return ok
 
     def _bl_on_drop(self, event):
-        """拖放事件：把拖进来的文件加入黑名单。"""
+        """拖放事件：文件按内容加入黑名单；链接按地址加入（v3.1.43 新增）。"""
         try:
             data = event.data
             if isinstance(data, str):
@@ -6730,11 +6932,44 @@ class ScraplingGrabberGUI:
                     paths = [data]
             else:
                 paths = list(data)
-            n = self._bl_add_paths([p for p in paths if p])
-            if n:
-                self._log('已从拖放添加 %d 个过滤样本' % n)
+            paths = [p for p in paths if p]
+            urls = [p for p in paths if p.lower().startswith(('http://', 'https://'))]
+            files = [p for p in paths if p not in urls]
+            if urls:
+                self._bl_add_urls(urls)
+            if files:
+                n = self._bl_add_paths(files)
+                if n:
+                    self._log('已从拖放添加 %d 个过滤样本' % n)
         except Exception as e:
             self._log('拖放处理失败: %s' % e)
+
+    def _bl_add_urls(self, urls):
+        """直接把图片地址加入黑名单 —— 不需要本地文件，下载前就能拦住。"""
+        import time
+        conn = self._hashdb(None)
+        if not conn:
+            self._log('无法打开黑名单库，链接未添加')
+            return 0
+        ok = 0
+        for u in urls:
+            k = self._bl_norm_url(u)
+            if not k:
+                continue
+            try:
+                conn.execute('INSERT OR REPLACE INTO bl '
+                             '(hash,name,added,url,raw_hash,path_key) VALUES (?,?,?,?,?,?)',
+                             ('url:' + k, os.path.basename(k), time.time(), u, None, k))
+                ok += 1
+                self._log('黑名单 +1(地址): %s —— 该地址以后不再下载' % u[:100])
+            except Exception as e:
+                self._log('添加地址失败 %s: %s' % (u[:60], e))
+        try:
+            conn.commit()
+        except Exception:
+            pass
+        self._bl_refresh()
+        return ok
 
     def _bl_pick_files(self):
         """按钮方式选择样本文件（拖放不可用时的备选）。"""
@@ -6776,9 +7011,15 @@ class ScraplingGrabberGUI:
         - 记录 (hash, path, size)：命中重复时**先确认库里那个文件还在且大小一致**才判重复，
           这样即使用户清空过下载目录、哈希库还在，也不会把整个目录判成"全是重复"而拒绝保存。
         """
-        if getattr(self, '_hashdb_conn', None) is not None and \
-                getattr(self, '_hashdb_key', None) == save_dir:
-            return self._hashdb_conn
+        # v3.1.43：按 save_dir 分别缓存连接。下载循环里「全局黑名单库」与
+        # 「保存目录判重库」会被交替访问，单连接缓存会导致每张图开关两次库。
+        cache = getattr(self, '_hashdb_cache', None)
+        if cache is None:
+            cache = {}
+            self._hashdb_cache = cache
+        ck = '__global__' if save_dir is None else str(save_dir)
+        if ck in cache:
+            return cache[ck]
         try:
             import sqlite3
             import hashlib
@@ -6791,9 +7032,25 @@ class ScraplingGrabberGUI:
                          'hash TEXT PRIMARY KEY, path TEXT, size INTEGER)')
             conn.execute('CREATE TABLE IF NOT EXISTS bl ('
                          'hash TEXT PRIMARY KEY, name TEXT, added REAL)')
+            # v3.1.43：黑名单要能"下载前拦截"，必须知道样本对应的来源 URL 和原始字节哈希
+            for ddl in ('ALTER TABLE bl ADD COLUMN url TEXT',
+                        'ALTER TABLE bl ADD COLUMN raw_hash TEXT',
+                        'ALTER TABLE bl ADD COLUMN path_key TEXT'):
+                try:
+                    conn.execute(ddl)
+                except Exception:
+                    pass
+            # seen：本地最终文件 md5 -> 下载时的原始内容 md5 + 来源 URL
+            # 拖进来的样本是"落盘后的文件"，而站点判黑名单用的是"下载到的原始字节"，
+            # 转格式/改扩展名后两者不一致，靠这张表把两边接起来。
+            conn.execute('CREATE TABLE IF NOT EXISTS seen ('
+                         'file_hash TEXT PRIMARY KEY, raw_hash TEXT, url TEXT, '
+                         'path_key TEXT, added REAL)')
+            conn.execute('CREATE INDEX IF NOT EXISTS idx_seen_path ON seen(path_key)')
             conn.commit()
             self._hashdb_conn = conn
             self._hashdb_key = save_dir
+            cache[ck] = conn
             return conn
         except Exception:
             return None
@@ -6817,14 +7074,25 @@ class ScraplingGrabberGUI:
             pass
         return None
 
-    def _dup_record(self, save_dir, digest, filepath, size):
-        """登记一条"已保存"记录。"""
+    def _dup_record(self, save_dir, digest, filepath, size, url=None, raw_digest=None):
+        """登记一条"已保存"记录；带 url 时同时登记「文件md5 -> 原始md5 + 来源URL」"""
         conn = self._hashdb(save_dir)
         if not conn:
             return
         try:
             conn.execute('INSERT OR REPLACE INTO h VALUES (?,?,?)', (digest, filepath, size))
             conn.commit()
+        except Exception:
+            pass
+        if not url:
+            return
+        try:
+            g = self._hashdb(None)
+            if g:
+                g.execute('INSERT OR REPLACE INTO seen VALUES (?,?,?,?,?)',
+                          (digest, raw_digest or digest, url, self._bl_norm_url(url),
+                           time.time()))
+                g.commit()
         except Exception:
             pass
 
@@ -6839,7 +7107,13 @@ class ScraplingGrabberGUI:
             return []
 
     def _bl_add_file(self, path):
-        """把一个文件加入过滤黑名单（按内容 MD5）。返回 (hash, ok) 。"""
+        """把一个文件加入过滤黑名单（按内容 MD5）。返回 (hash, err)。
+
+        v3.1.43：拖进来的通常是「程序已经存好的成品文件」，而站点判黑名单用的是
+        「下载到的原始字节」——中间只要转过格式（webp→jpg）或改过扩展名，两个 md5 就永远对不上，
+        于是永远拦不住。所以这里反查 seen 表：能查到来历时，把原始哈希 + 来源 URL 一起登记，
+        下次同一个 URL 在发请求之前就被跳过（不耗流量）。
+        """
         import hashlib
         import time
         try:
@@ -6850,12 +7124,36 @@ class ScraplingGrabberGUI:
         conn = self._hashdb(None)
         if not conn:
             return None, '无法打开黑名单库'
+        raw, url, pkey = digest, None, None
         try:
-            conn.execute('INSERT OR REPLACE INTO bl VALUES (?,?,?)',
-                         (digest, os.path.basename(path), time.time()))
+            row = conn.execute('SELECT raw_hash, url, path_key FROM seen WHERE file_hash=?',
+                               (digest,)).fetchone()
+            if row:
+                raw = row[0] or digest
+                url = row[1]
+                pkey = row[2]
+        except Exception:
+            pass
+        try:
+            ts = time.time()
+            conn.execute('INSERT OR REPLACE INTO bl '
+                         '(hash,name,added,url,raw_hash,path_key) VALUES (?,?,?,?,?,?)',
+                         (digest, os.path.basename(path), ts, url, raw, pkey))
+            # 原始字节哈希也登记一条：下载时算的是原始 content，用它才命中
+            if raw and raw != digest:
+                conn.execute('INSERT OR REPLACE INTO bl '
+                             '(hash,name,added,url,raw_hash,path_key) VALUES (?,?,?,?,?,?)',
+                             (raw, os.path.basename(path) + ' [原始]', ts, url, raw, pkey))
             conn.commit()
         except Exception as e:
             return None, str(e)
+        # 给调用方一句人话，说明这个样本到底是"能提前拦"还是"只能事后比"
+        if pkey or url:
+            self._bl_last_note = '已绑定来源 %s，下次同地址直接跳过（不发请求）' % (
+                (pkey or url)[:60])
+        else:
+            self._bl_last_note = ('未找到来源地址（不是本程序下载的？）—— '
+                                  '只能按内容比对，站点图与本地文件字节不同就拦不住')
         return digest, None
 
     def _bl_remove(self, digest):
@@ -6888,6 +7186,42 @@ class ScraplingGrabberGUI:
             return bool(r)
         except Exception:
             return False
+
+    # ===== v3.1.43：URL 级黑名单（在发请求之前就跳过，真正省流量）=====
+    @staticmethod
+    def _bl_norm_url(url):
+        """把图片地址归一成可比的 key：去协议/域名/query，去掉尺寸后缀与扩展名。
+
+        /photos/001a0cb420728/0001_600x0.webp 与 /photos/001a0cb420728/0001.jpg
+        归一后都是 /photos/001a0cb420728/0001 —— 预览图和原图能对上同一个样本。
+        """
+        import re
+        from urllib.parse import urlparse
+        try:
+            p = urlparse(url or '').path or (url or '')
+        except Exception:
+            p = url or ''
+        p = (p or '').lower()
+        if not p:
+            return ''
+        p = re.sub(r'[?#].*$', '', p)
+        p = re.sub(r'(_\d+x\d+)?\.(jpe?g|png|webp|avif|gif|bmp'
+                   r'|mp4|m4v|mov|webm|mkv)$', '', p)
+        return p
+
+    def _bl_url_keys(self):
+        """黑名单里已绑定来源地址的归一 key 集合。"""
+        conn = self._hashdb(None)
+        if not conn:
+            return set()
+        keys = set()
+        try:
+            for row in conn.execute('SELECT path_key FROM bl'):
+                if row and row[0]:
+                    keys.add(row[0])
+        except Exception:
+            pass
+        return keys
 
     def _logfile(self):
         """日志文件路径（按天分文件，超约 8MB 自动改名 .log.1）。
@@ -8459,10 +8793,30 @@ class ScraplingGrabberGUI:
         self.root.after(1000, self._update_timer)
 
     def _extract_next_page(self, page, base_url):
-        """从列表页提取下一页链接（支持文本、class、URL模式、页码数字链接）"""
+        """从列表页提取下一页链接（支持 rel=next、文本、class、URL模式、页码数字链接）"""
         import re
         from urllib.parse import urljoin, urlparse
         base_domain = urlparse(base_url).netloc.replace('www.', '')
+
+        # ===== 0) rel="next"（语义化分页，最可靠；xchina01 新版就是这条路）=====
+        # 新版把翻页改成路径式 /photos/new/2，且 <a rel="next"> 直接标好，先用它，
+        # 避免下面「找最小的大于当前页的页码」在 /photos/new 这种首页无页码时误判。
+        if _site_rules is not None and _site_rules.site_of(base_url):
+            try:
+                _nx = _site_rules.next_page_url(getattr(page, 'html_content', '') or '', base_url)
+                if _nx:
+                    return _nx
+            except Exception:
+                pass
+        try:
+            for a in page.css('a[rel="next"]'):
+                href = a.attrib.get('href', '')
+                if href and not href.startswith(('#', 'javascript:')):
+                    full = urljoin(base_url, href)
+                    if base_domain in full:
+                        return full
+        except Exception:
+            pass
 
         # 常见的下一页链接文本
         next_texts = ['下一页', '下页', 'next', 'Next', '>', '»', '后一页', '后页']
@@ -9560,6 +9914,59 @@ class ScraplingGrabberGUI:
         except Exception:
             pass
 
+        # ===== 站点专属补全（site_rules.py）=====
+        # 有的站详情页只渲染前 N 张（xchina01 固定 24 张），剩下的张数只给个「66P」徽标，
+        # 原图也不在 HTML 里，只能按 /<album>/0001_600x0.webp → /<album>/0001.jpg 推导。
+        # 这里补出来的地址仍然走 try_add() 的同一套过滤（扩展名/垃圾源/视频开关）。
+        if _site_rules is not None and html:
+            try:
+                if _site_rules.site_of(url):
+                    _want_v = True
+                    try:
+                        _want_v = bool(self.download_video_var.get())
+                    except Exception:
+                        pass
+                    _info = _site_rules.album_info(html, url)
+                    if _info.get('photos'):
+                        _before = len(img_urls)
+                        for _u in _site_rules.expand_images(html, url, want_video=_want_v):
+                            try_add(_site_rules.normalize_asset(_u))
+                        _added = len(img_urls) - _before
+                        # 清掉「不属于本帖」的图：详情页底部有相关推荐/模特头像，
+                        # 它们是别的相册的预览图 + 站点上传目录，抓下来纯属噪音
+                        _alb = _info.get('album') or ''
+                        if _alb:
+                            _lu_pool = {u.lower() for u in img_urls}
+                            _drop = []
+                            for _u in img_urls:
+                                _lu = _u.lower()
+                                if 'upload.xchina01.com' in _lu or '/video-posters/' in _lu:
+                                    _drop.append(_u)
+                                    continue
+                                # 站点有 photos 与 photos2 两套目录，前缀要一起吃掉，
+                                # 否则 photos2 的图会被当成「别人的相册」全数剔除
+                                _m = re.search(r'/(photos2?)/([0-9a-f]{6,})/', _lu)
+                                if _m and _m.group(2) != _alb:
+                                    _drop.append(_u)
+                                    continue
+                                # 同相册的预览图（0001_600x0.webp）已经被推导出的原图覆盖，
+                                # 留着只会让下载器多跑一轮「预览→原图」的候选回退
+                                _pm = re.match(r'^(.*)_\d{2,5}x\d{1,5}\.(?:webp|jpe?g|png|avif)$', _lu)
+                                if _pm and (_pm.group(1) + '.jpg') in _lu_pool:
+                                    _drop.append(_u)
+                            for _u in _drop:
+                                img_urls.discard(_u)
+                            if _drop:
+                                self._log('站点规则[xchina]: 剔除相关推荐/头像/已被原图覆盖的预览 %d 条'
+                                          % len(_drop))
+                        self._log('站点规则[%s]: 相册 %s 共 %sP%s（编号 %s 位），'
+                                  '页面只给了一部分，按命名规律补出 %d 个直链，最终 %d 张'
+                                  % ('xchina', _info.get('album') or '?', _info.get('photos'),
+                                     ('+%sV' % _info.get('videos')) if _info.get('videos') else '',
+                                     _info.get('width') or '?', _added, len(img_urls)))
+            except Exception as _sre:
+                self._log('站点规则补全失败（忽略，按页面结果继续）: %s' % str(_sre)[:100])
+
         # 调试日志：输出提取到的图片数量
         self._log('图片提取: 共提取到 %d 张图片' % len(img_urls))
         if smart_filter:
@@ -9585,6 +9992,24 @@ class ScraplingGrabberGUI:
                 return False
             return True
         img_urls = [u for u in img_urls if _looks_like_img(u)]
+        # ===== v3.1.43：URL 级黑名单 —— 在发请求之前就移除，这些图不会再消耗流量 =====
+        pre_skipped = 0
+        try:
+            _bl_keys = self._bl_url_keys()
+            if _bl_keys:
+                _kept, _hit = [], 0
+                for u in img_urls:
+                    if self._bl_norm_url(u) in _bl_keys:
+                        _hit += 1
+                        self._log('跳过[黑名单地址·未下载]: %s' % u[:110])
+                    else:
+                        _kept.append(u)
+                if _hit:
+                    self._log('黑名单地址命中 %d 张，已从下载队列移除' % _hit)
+                img_urls = _kept
+                pre_skipped = _hit
+        except Exception as e:
+            self._log('URL 黑名单预过滤出错（忽略）: %s' % e)
         # 下载前 AI 预筛（可选）：只对规则拿不准的 URL 调模型，拿得准的不消耗算力
         if getattr(self, 'ai_prescreen_var', None) is not None and self.ai_prescreen_var.get():
             if self.ai_ok or (self.ai_proc and self.ai_proc.poll() is None):
@@ -9601,6 +10026,8 @@ class ScraplingGrabberGUI:
         os.makedirs(save_dir, exist_ok=True)
         success = 0
         fail = 0
+        # pre_skipped 不并进 skipped：进度条分母是过滤后的 len(img_urls)，
+        # 并进去会让「已处理数」超过总数；只在收尾统计里补上。
         skipped = 0
         total_bytes = 0
         orig_ok = 0          # 换成原图的张数
@@ -9689,7 +10116,8 @@ class ScraplingGrabberGUI:
                                   % (_h[:8], success + fail + skipped + 1, len(img_urls),
                                      os.path.basename(fp), _old))
                         return ''
-                    self._dup_record(save_dir, _h, fp, os.path.getsize(fp))
+                    self._dup_record(save_dir, _h, fp, os.path.getsize(fp),
+                                     url=url, raw_digest=_h)
                 except Exception:
                     pass
                 return fp
@@ -9726,9 +10154,16 @@ class ScraplingGrabberGUI:
                 if pattern in img_url_lower:
                     img_url = img_url_lower.replace(pattern, replacement)
                     break
-            # xchina 站：视频/大图真实在 img.xchina.io CDN，页面里写的 xchina.co 路径是错的
-            if img_url.startswith('https://xchina.co/') and ('/photos/' in img_url or '.mp4' in img_url):
-                img_url = 'https://img.xchina.io/' + img_url[len('https://xchina.co/'):]
+            # xchina 站：真实文件在图片 CDN，页面里写的 xchina.co 路径是错的
+            # （旧版 CDN img.xchina.io 仍在服务，新版主用 img.xchina01.com，统一归一到后者）
+            if img_url.startswith('https://xchina.co/') and (
+                    re.search(r'/photos2?/', img_url) or '.mp4' in img_url):
+                img_url = 'https://img.xchina01.com/' + img_url[len('https://xchina.co/'):]
+            if _site_rules is not None and img_url.startswith(('http://', 'https://')):
+                try:
+                    img_url = _site_rules.normalize_asset(img_url)
+                except Exception:
+                    pass
             # ===== v3.1.11：预览图地址 → 先试同目录原图（0001_600x0.webp → 0001.jpg），失败自动回退预览 =====
             try:
                 want_orig = bool(self.orig_img_var.get())
@@ -9820,20 +10255,21 @@ class ScraplingGrabberGUI:
                         if e in url_lower:
                             ext = e
                             break
-                    # ===== v3.1.39：按内容哈希去重 + v3.1.40 黑名单过滤（写盘前判定）=====
-                    digest = None
-                    if getattr(self, 'dedup_var', None) and self.dedup_var.get():
-                        import hashlib
-                        digest = hashlib.md5(content).hexdigest()
-                        # 黑名单优先级最高：用户明确不要的内容
-                        if self._bl_blocked(digest):
-                            skipped += 1
-                            self._log('跳过[黑名单 %s][%d/%d]: %s'
-                                      % (digest[:8], success + fail + skipped,
-                                         len(img_urls), os.path.basename(img_url)))
-                            if task_id:
-                                self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
-                            return
+                    # ===== v3.1.43：黑名单永远生效（与「相同内容只留一份」开关无关）=====
+                    # 之前黑名单判断被套在 dedup 开关里，用户没勾去重时黑名单等于失效。
+                    import hashlib
+                    digest = hashlib.md5(content).hexdigest()
+                    dedup_on = bool(getattr(self, 'dedup_var', None) and self.dedup_var.get())
+                    # 黑名单优先级最高：用户明确不要的内容
+                    if self._bl_blocked(digest):
+                        skipped += 1
+                        self._log('跳过[黑名单 %s][%d/%d]: %s'
+                                  % (digest[:8], success + fail + skipped,
+                                     len(img_urls), os.path.basename(img_url)))
+                        if task_id:
+                            self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
+                        return
+                    if dedup_on:
                         old = self._dup_exists(save_dir, digest, len(content))
                         if old:
                             skipped += 1
@@ -9882,12 +10318,15 @@ class ScraplingGrabberGUI:
                     except Exception:
                         pass  # 转失败就保留原文件
                     # v3.1.39：登记哈希（转格式后按最终文件内容算，保证后续能正确判重）
+                    # v3.1.43：同时登记「最终文件md5 → 原始content md5 + 来源URL」，
+                    #          拖黑名单时靠它反查，才能做到「下次同一个地址根本不下载」
                     if digest:
                         try:
                             import hashlib as _hl
                             with open(filepath, 'rb') as _f:
                                 _d = _hl.md5(_f.read()).hexdigest()
-                            self._dup_record(save_dir, _d, filepath, os.path.getsize(filepath))
+                            self._dup_record(save_dir, _d, filepath, os.path.getsize(filepath),
+                                             url=img_url, raw_digest=digest)
                         except Exception:
                             pass
                     success += 1
@@ -9949,8 +10388,10 @@ class ScraplingGrabberGUI:
             self._log('原图替换: %d 张取到原图%s' % (
                 orig_ok,
                 ('，%d 张原图地址不可用已回退预览图' % orig_fallback) if orig_fallback else ''))
-        self._log('下载完成: 成功 %d, 失败 %d, 跳过 %d, 总计 %d' % (success, fail, skipped, len(img_urls)))
-        return success, fail, skipped
+        self._log('下载完成: 成功 %d, 失败 %d, 跳过 %d（其中黑名单地址预跳过 %d）, 总计 %d'
+                  % (success, fail, skipped + pre_skipped, pre_skipped,
+                     len(img_urls) + pre_skipped))
+        return success, fail, skipped + pre_skipped
 
     def _cdp_scroll_sweep(self, send_cdp, direct_js, seen, sink, rounds=6,
                           pause=1.2):

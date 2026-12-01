@@ -1,0 +1,55 @@
+{
+  "site": "xchina01（小黄书新版）",
+  "hosts": [
+    "xchina01.com",
+    "www.xchina01.com",
+    "xchina.co",
+    "www.xchina.co",
+    "xchina01.net"
+  ],
+  "cdn": [
+    "img.xchina01.com",
+    "img.xchina.io",
+    "r2.xchina01.com"
+  ],
+  "list_urls": [
+    "/photos",
+    "/photos/new",
+    "/photos/tag/<tag>",
+    "/photo-series/<id>",
+    "/models",
+    "/model/<id>",
+    "/videos",
+    "/videos/new",
+    "/video-series/<n>",
+    "/video-category/<slug>",
+    "/search?q="
+  ],
+  "pager": {
+    "type": "path",
+    "pattern": "/photos/new/<n>",
+    "attr": "rel=\"next\"",
+    "total": "form[data-page-jump][data-total]"
+  },
+  "detail": {
+    "album_id": "/photo/<hex>",
+    "photos_badge": "(\\d+)P(\\s*\\+\\s*(\\d+)V)?",
+    "preview_cap": 24
+  },
+  "image": {
+    "preview": "<album>/NNNNN_600x0.webp",
+    "original": "<album>/NNNNN.jpg",
+    "width": "继承预览文件名的数字位宽（4 位/5 位都可能）"
+  },
+  "video": {
+    "inline": "data-inline-videos(JSON)",
+    "file": "<album>/NNNNN.mp4",
+    "site_video": "/video/<id> → #video-player[data-src=/hls/<id>/master.m3u8]"
+  },
+  "anti_bot": {
+    "server": "cloudflare",
+    "needs": "TLS 指纹伪装 / 真实浏览器",
+    "cookie": "_xcs（photoShow 看图页需要）",
+    "rate": "≈1 请求/秒 安全"
+  }
+}
