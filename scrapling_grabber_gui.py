@@ -691,7 +691,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v3.1.48'
+APP_VERSION = 'v3.1.49'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -4475,6 +4475,10 @@ class ScraplingGrabberGUI:
         key = hashlib.md5((save_dir or 'default').encode('utf-8')).hexdigest()[:12]
         return os.path.join(base, 'progress_%s.json' % key)
 
+    # v3.1.49：进度库格式版本。之前「抓一半也算完成」，再加上垃圾链接被当成帖子，
+    # 库里的记录已经不可信；旧格式一律视为过期，让下一轮全量重扫一次。
+    PROGRESS_SCHEMA = 2
+
     def _load_progress(self, save_dir):
         """加载抓取进度，返回已完成的帖子URL集合"""
         import os
@@ -4485,7 +4489,15 @@ class ScraplingGrabberGUI:
         try:
             with open(progress_file, 'r', encoding='utf-8') as f:
                 data = json.load(f)
-            completed_urls = set(data.get('completed_urls', []))
+            raw = list(data.get('completed_urls', []))
+            if data.get('schema') != self.PROGRESS_SCHEMA:
+                self._log('进度库为旧版（%d 条）：当时翻页中断也会记「完成」，不可信 → 本轮全量重扫'
+                          % len(raw))
+                return set()
+            completed_urls = set(u for u in raw if self._is_post_url(u))
+            dropped = len(raw) - len(completed_urls)
+            if dropped:
+                self._log('进度库已清理 %d 条非帖子记录（排序链接/聚合页/镜像页）' % dropped)
             self._log('加载进度: 已完成 %d 个帖子' % len(completed_urls))
             return completed_urls
         except Exception as e:
@@ -4501,6 +4513,7 @@ class ScraplingGrabberGUI:
         try:
             os.makedirs(save_dir, exist_ok=True)
             data = {
+                'schema': self.PROGRESS_SCHEMA,
                 'completed_urls': list(completed_urls),
                 'total': len(completed_urls),
                 'last_update': time.strftime('%Y-%m-%d %H:%M:%S')
@@ -7336,6 +7349,10 @@ class ScraplingGrabberGUI:
             self.task_tree.delete(item)
         # 清空上一次的CDP直读原图缓存
         self._cdp_direct_urls = []
+        # v3.1.49：本轮「翻页中途断掉、只抓到部分页」的帖子地址集合。
+        # 以前只要 success>0 就写进进度库，于是 72P 抓到 30P 也算「完成」，
+        # 下次增量扫描直接跳过 —— 用户看到的就是「怎么只抓到几个」。
+        self._walk_bad = set()
         # 禁用重试失败按钮
         if hasattr(self, 'retry_btn'):
             self.retry_btn.config(state='disabled')
@@ -7764,8 +7781,7 @@ class ScraplingGrabberGUI:
                         # 那些图属于别的相册，跟着首屏一起进了下载队列 —— 翻页那边有同样的
                         # 过滤，这里补首屏，否则相册只有 2 页时看到的仍是「一堆广告图」。
                         try:
-                            _am0 = re.search(r'/photos?/([0-9a-f]{6,})', url or '')
-                            _alb0 = _am0.group(1) if _am0 else ''
+                            _alb0 = self._album_id(url)   # v3.1.49：认 photo-series / model-photos
                             if _alb0 and self._cdp_direct_urls:
                                 _kept = []
                                 for _u0 in self._cdp_direct_urls:
@@ -7817,11 +7833,7 @@ class ScraplingGrabberGUI:
                                 # 现在先问页面自己三件事：地址真到第 N 页了吗 / 图是本相册的吗 / 还有料吗。
                                 _p0 = url_page_no(url) or 1
                                 _alb = ''
-                                try:
-                                    _am = re.search(r'/photos?/([0-9a-f]{6,})', url or '')
-                                    _alb = _am.group(1) if _am else ''
-                                except Exception:
-                                    _alb = ''
+                                _alb = self._album_id(url)   # v3.1.49：同上
                                 if _p0 > 1:
                                     self._log('站内翻页: 起始地址已是第 %d 页，从第 %d 页接着翻（不重复抓）'
                                               % (_p0, _p0 + 1))
@@ -7985,6 +7997,10 @@ class ScraplingGrabberGUI:
                         except Exception as _ape:
                             self._log('站内翻页中断（%s）→ 已抓到 %d 张，后续页未抓'
                                       % (str(_ape)[:80], len(self._cdp_direct_urls)))
+                            try:
+                                self._walk_bad.add(url)   # 别把半截结果记成「已完成」
+                            except Exception:
+                                pass
                         # ===== 视频轮播：点"下一个"收集同页多个视频（3/3 这种看图器）=====
                         try:
                             for _v in range(10):
@@ -8141,11 +8157,28 @@ class ScraplingGrabberGUI:
                 links.add(full_url)
 
         rule_links = sorted(list(links))
+
+        # v3.1.49：卡片识别会把「排序链接 / 模特主页 / 语言镜像列表页」也算成帖子。
+        # 实测一次 24 套的模特页被识别成 36 个，其中 12 个是垃圾：
+        #   ?sort=hot、?sort=comment、/model/<id>、es.xchina01.com/.../2 ……
+        # 这些抓下去只有「页面不存在」+一堆推荐图，还会占掉增量进度。
+        def _clean(lst, tag):
+            kept, dropped = [], []
+            for _u in lst:
+                (kept if self._is_post_url(_u, base_url) else dropped).append(_u)
+            if dropped:
+                self._log('帖子识别: 丢弃 %d 个非帖子链接（排序/聚合页/镜像），保留 %d 个'
+                          % (len(dropped), len(kept)))
+                for _d in dropped[:3]:
+                    self._log('   ↳ 丢弃: %s' % _d[:100])
+            return kept
+
+        card_links = _clean(card_links, 'card')
         if card_links:
             self._log('帖子识别: 卡片式条目 %d 个（形态规则另有 %d 个，按卡片结果取）'
                       % (len(card_links), len(rule_links)))
             return card_links
-        return rule_links
+        return _clean(rule_links, 'rule')
 
     def _extract_card_links(self, page, base_url, html=None, min_repeat=3):
         """卡片式条目识别：列表页里「带图 + 同型反复出现」的链接才是帖子
@@ -9219,6 +9252,10 @@ class ScraplingGrabberGUI:
                     except Exception as e2:
                         self._log('  第 %d 页重试仍失败: %s → 站内翻页中断，只抓到前 %d 页'
                                   % (n, str(e2)[:90], n - 1))
+                        try:
+                            self._walk_bad.add(base_url)   # 半截结果不记「已完成」
+                        except Exception:
+                            pass
                         break
                 new = [u for u in sub_imgs if u not in seen]
                 for u in new:
@@ -9517,27 +9554,113 @@ class ScraplingGrabberGUI:
     _XC_HOSTS = ('xchina01.com', 'img.xchina01.com', 'upload.xchina.io',
                  'upload.xchina01.com', 'xchina.click', 'xchina.co')
 
-    def _keep_xc_url(self, u, alb):
-        """xchina 相册页的 URL 归属判定：只留本相册的正文资源（v3.1.48）。
+    # v3.1.49：相册 ID 提取统一入口。
+    #   旧代码在两处各写了一版 `re.search(r'/photos?/([0-9a-f]{6,})', url)`：
+    #     · /photo/<id>          → 命中，alb=id ✔
+    #     · /photo-series/<id>   → **不命中**（photo 后面是 "-"）→ alb='' → 过滤整段失效
+    #     · /model-photos/<id>   → **不命中**（"model-photos/" 前面不是 "/"）→ 同上
+    #     · /model/<id>          → 不命中
+    #   结果：AI图区（photo-series）和模特页这两种帖子的下载队列完全没过滤，
+    #   569 个 /media/ 头像、319 个 xchina.click 广告全进了队列（日志「过小」刷屏就是这个）。
+    _RE_ALBUM_ID = re.compile(r'/(?:photo|photos|photo-series|series|album|cos)/'
+                              r'([0-9A-Za-z]{6,})')
+    # 列表页 / 聚合页 / 功能页：这些路径永远不是「一个帖子」
+    _RE_NOT_POST = re.compile(r'^/(?:model|model-photos|tag|tags|studio|studios|'
+                              r'category|categories|search|page|pages|list|'
+                              r'login|register|about|blog|assets|user|users)(?:/|$)')
 
-        老判据只挡「/photos/<别的相册ID>/」，没有相册段的一律放行 —— 于是
-        头像 upload.xchina.io/media/*、推荐位 xchina.click/upload/*、压缩 JS 里被
-        正则误抓的 `B.Mov`、被实体截断的 `&quot;chrome-extension://…` 全都进了
-        下载队列。日志里成片的「跳过[过小 …]」「下载失败[HTTP 404]」和任务行的
-        「部分失败」基本都是它们贡献的，还白白占着 4 个下载线程。
-        现在改成白名单：站点家族域名必须带本相册 ID 才留。
+    @classmethod
+    def _album_id(cls, u):
+        """从帖子地址里取相册 ID；取不到返回 ''（调用方按「不过滤」处理）。"""
+        try:
+            from urllib.parse import urlparse
+            path = urlparse(u or '').path or ''
+        except Exception:
+            return ''
+        m = cls._RE_ALBUM_ID.search(path)
+        return m.group(1) if m else ''
+
+    @staticmethod
+    def _is_xc_host(host):
+        h = (host or '').lower()
+        return 'xchina' in h
+
+    @classmethod
+    def _is_post_url(cls, u, base_url=''):
+        """是不是「一个帖子/相册」的地址（只对 xchina 家族收紧，别的站一律放行）。
+
+        日志实测混进列表的垃圾：
+          .../model-photos/6159c7006e89a?sort=hot     ← 排序链接（同一页换个 query）
+          .../model-photos/6159c7006e89a?sort=comment ← 同上
+          https://es.xchina01.com/model-photos/.../2  ← 语言镜像的列表页
+          .../model/6159c7006e89a                     ← 模特主页（自己）
+        这些都被当帖子抓过：翻页全是「页面不存在」，还各自产出一批推荐图。
         """
-        if not alb:
+        try:
+            from urllib.parse import urlparse
+            sp = urlparse(u or '')
+        except Exception:
             return True
-        ls = (u or '').lower()
-        if '&quot;' in ls or '&amp;' in ls or ls.startswith(('chrome-extension:', 'chrome:', 'data:')):
+        host = (sp.netloc or '').lower()
+        if not cls._is_xc_host(host):
+            return True
+        path = (sp.path or '').rstrip('/') or '/'
+        if path == '/':
             return False
-        # 视频封面（video-posters）是 1:1 小图，正文不需要
+        if cls._RE_NOT_POST.match(path):
+            return False
+        if sp.query and re.search(r'(?:^|&)(?:sort|page|p|order|tab)=', sp.query, re.I):
+            return False
+        # 换了子域（es./tw./kr./en. 镜像）就不是同一个站点的帖子，会重复抓
+        try:
+            bhost = (urlparse(base_url or '').netloc or '').lower()
+            if bhost and host != bhost and host.replace('www.', '') != bhost.replace('www.', ''):
+                return False
+        except Exception:
+            pass
+        # 必须是「/<分类>/<ID>」形态，且 ID 至少 5 位；允许末尾跟页号（/photo/<id>/2）
+        return bool(re.match(r'^/[a-z0-9_-]+/[0-9A-Za-z_-]{5,}(?:/\d{1,4})?$', path))
+
+    def _keep_xc_url(self, u, alb):
+        """xchina 相册页的 URL 归属判定（v3.1.49，保守版）。
+
+        ⚠️ 曾经想写成「必须带本相册 ID 才留」的白名单 —— 实测行不通：
+        相册页里正文图有两种形态，
+          ① 原图  https://img.xchina01.com/photos2/<相册ID>/0033.jpg
+          ② 缩略图 https://upload.xchina.io/media/65f354c243fb6.webp   ← 不带相册 ID
+        ② 是页面实际渲染的 <img src>，也是「原图替换」的输入；按 ID 硬筛会把整帖清空。
+        所以只做「排除法」，只丢确实不是正文的东西：
+          · HTML 实体残片 / chrome-extension / data: / blob:
+          · /video-posters/（视频封面小图）
+          · xchina.click/upload/*（推荐位广告，实测全是 7~80KB 小图）
+          · upload.xchina01.com/{model,series}/*（模特头像、系列封面）
+          · 明确属于「别的相册」的原图（/photos?/<别的ID>/）
+        不含相册 ID 的缩略图一律放行 —— 宁可多下一张重复图，也不能把正片筛没。
+        """
+        ls = (u or '').lower()
+        if not ls:
+            return False
+        if '&quot;' in ls or '&amp;' in ls or ls.startswith(('chrome-extension:', 'chrome:', 'data:', 'blob:')):
+            return False
         if '/video-posters/' in ls:
             return False
-        if not any(h in ls for h in self._XC_HOSTS):
+        try:
+            from urllib.parse import urlparse
+            host = urlparse(ls).netloc
+        except Exception:
+            host = ''
+        if not self._is_xc_host(host):
             return True
-        return alb.lower() in ls
+        # 广告 / 头像 / 系列封面桶
+        if 'xchina.click/' in ls:
+            return False
+        if re.search(r'upload\.xchina01\.com/(?:model|series|avatar)/', ls):
+            return False
+        # 只丢「明确属于别的相册」的原图；缩略图（无相册段）保留
+        m = re.search(r'/photos2?/([0-9a-z]{6,})/', ls)
+        if alb and m and m.group(1) != alb.lower():
+            return False
+        return True
 
     def _find_full_list_url(self, html, base_url):
         """聚合主页 → 它的「全量列表」子页；不是聚合页 / 找不到就返回 None。
@@ -9991,7 +10114,12 @@ class ScraplingGrabberGUI:
                         fail_count += fail
                     # 根据下载结果判断状态
                     total_processed = success + fail + skipped
-                    if fail == 0 and skipped == 0:
+                    _bad_walk = post_url in getattr(self, '_walk_bad', set())
+                    if _bad_walk:
+                        # 翻页中途断了：图只抓了一部分，绝不能记「完成」
+                        self._update_task(task_id, status='部分完成(翻页中断)')
+                        self._log('  本条翻页中断，仅保存已抓到的 %d 张 → 不记入进度，下次重抓' % success)
+                    elif fail == 0 and skipped == 0:
                         self._update_task(task_id, status='完成')
                     elif fail == 0 and skipped > 0:
                         self._update_task(task_id, status='完成(跳过%d张)' % skipped)
@@ -9999,8 +10127,8 @@ class ScraplingGrabberGUI:
                         self._update_task(task_id, status='部分失败')
                     else:
                         self._update_task(task_id, status='失败')
-                    # 标记帖子为已完成（增量扫描）
-                    if success > 0:
+                    # 标记帖子为已完成（增量扫描）；翻页中断的不算
+                    if success > 0 and not _bad_walk:
                         self._mark_post_completed(save_dir, post_url, completed_urls)
                 else:
                     self._update_task(task_id, status='无图片')
