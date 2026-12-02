@@ -4,6 +4,7 @@ import os
 import re
 import sys
 import time
+import random
 import threading
 import subprocess
 import glob
@@ -112,6 +113,45 @@ def orig_url_candidates(url):
         return cands
     except Exception:
         return fallback
+
+
+# ===== 预览 / 缩略图地址判定（v3.1.51）=====
+# 站点正文的 <img src> 往往只是缩略图：.../0043_600x0.webp（30~60KB）或
+# upload.xchina.io/media/xxx.webp（6~40KB）。原图常因出口被 CDN 拒（421）或本身
+# 不存在而拿不到，此时预览图就是「唯一可得的正片」。用户设的「最小尺寸」本意是
+# 滤图标/表情，不该把整帖预览一起毙掉 —— 预览只按 8KB 兜底（再小才是占位/图标）。
+_PREVIEW_RE = re.compile(r'_(?:300|400|600|800|1000)x\d+\.', re.IGNORECASE)
+
+
+def is_preview_url(url):
+    u = (url or '').lower()
+    if _PREVIEW_RE.search(u):
+        return True
+    if '/media/' in u and 'upload.xchina' in u:
+        return True
+    return False
+
+
+def orig_only_candidates(url):
+    """只返回「原图候选」，绝不包含预览/缩略图地址（v3.1.52）。
+
+    用户口径：预览图不要，那么小留着没意义 —— 干脆只存原图。
+    推不出原图时返回空列表，调用方应当跳过这张，而不是退回去下缩略图。
+
+    xchina 的 CDN 实测：原图只有 .jpg（photos/photos2 目录），
+    `0020.webp` 这种「同格式原图」会回 200 + 399 字节 HTML（文件不存在），
+    所以对 xchina 的 CDN 只留 .jpg，别为一张图多烧一次请求和风控配额。
+    """
+    cands = [u for u in orig_url_candidates(url) if not is_preview_url(u)]
+    try:
+        host = (urllib.parse.urlsplit(url).netloc or '').lower()
+        if host.endswith(('img.xchina01.com', 'img.xchina.io', 'xchina.co')) and cands:
+            jpg = [u for u in cands if urllib.parse.urlsplit(u).path.lower().endswith('.jpg')]
+            if jpg:
+                return jpg
+    except Exception:
+        pass
+    return cands
 
 
 # ===== 列表页条目形态归一化（v3.1.12）=====
@@ -308,29 +348,26 @@ def strip_pkcs7(data):
     return data
 
 
-POST_PAGE_HARD_CAP = 200   # 「最多页」填 0（不限）时，帖内翻页的兜底上限
+POST_PAGE_HARD_CAP = 200   # 「帖子翻页」填 0（按站点实际页数）时的兜底上限
 
-def station_page_cap(max_pages, page_end):
-    """算「站内翻页」的上限：页码终止页填了就跟「最多页」取小，留空则只受「最多页」控制。
+def station_page_cap(max_pages):
+    """算「帖子翻页」的上限（v4.0.0：只受「帖子翻页 最多 N 页」控制）。
 
-    v3.1.15 起「页码」不只管列表页，也当站内翻页（/2.html、/3.html…）的上限 ——
-    不然用户填 1-4、程序却按「最多页」100 一路翻，看着就是"页码没生效"。
+    以前这里还叠加「页码」终止页，于是列表页的范围会把帖内翻页一起截断，
+    用户根本分不清是哪一层在生效 —— 现在两层彻底解耦：
+      · 网页翻页 → page_range_start / page_range_end（只管列表页）
+      · 帖子翻页 → post_page_max（只管帖内页，0 = 按站点分页器的真实页数）
 
-    v3.1.45：「最多页」填 0 在列表页表示「翻到站尾」，这里必须同口径 ——
-    以前直接把 0 原样返回，`_cap < 2` 成立，于是每个相册都被判定成「没有第 2 页」，
-    表现就是「完全不会翻页、每个帖子只抓首屏那 24 张」。
+    v3.1.45 的教训还在：0 不能原样返回，否则 `_cap < 2` 成立，
+    每个相册都被判成「没有第 2 页」，表现就是「完全不翻页、只抓首屏 24 张」。
     """
     try:
         mp = int(max_pages)
     except Exception:
-        mp = 100
-    try:
-        pe = int(page_end)
-    except Exception:
-        pe = 0
+        mp = 0
     if mp <= 0:
-        mp = POST_PAGE_HARD_CAP          # 0 = 不限，用兜底上限
-    return mp if pe <= 0 else min(pe, mp)
+        return POST_PAGE_HARD_CAP
+    return mp
 
 
 def url_page_no(u):
@@ -359,6 +396,73 @@ def title_page_no(t):
     """从标题里取「第 N 页」（xchina 等站点靠标题报页码）；取不到返回 0。"""
     m = re.search(r'第\s*(\d{1,4})\s*页', t or '')
     return int(m.group(1)) if m else 0
+
+
+# ===== v4.0.0：404 / 「页面不存在」判定 =====
+# 翻页翻过头时，站点不一定给 HTTP 404 —— xchina 这类站会返回 200 + 一张
+# 「页面不存在」页面（底部还挂着推荐位广告），旧逻辑看到新图就继续翻，
+# 于是越翻越远、抓回一堆推荐位。现在统一判一次标题/极短正文，命中就停止。
+# 标题里「一定是错误页」的强特征：v4.0.1 起标题只认这些，
+# 不再认裸的 404 —— 否则 Vol. 0404 这种编号会被当成错误页，翻一页就停。
+_RE_NOT_FOUND_STRONG = re.compile(
+    r'(页面不存在|页面未找到|内容不存在|找不到(?:该)?页面|'
+    r'not\s*found|page\s*not\s*found|error\s*404)',
+    re.IGNORECASE)
+# 正文极短时才额外看 404 字样（此时页面本来就没内容，不会误伤编号）
+_RE_NOT_FOUND_WEAK = re.compile(r'404')
+_RE_NOT_FOUND = _RE_NOT_FOUND_STRONG     # 兼容旧引用
+
+
+def looks_not_found(title='', html='', page=None):
+    """这一页其实是「页面不存在 / 404」吗？
+
+    page 参数是 scrapling 的页面对象（可选），优先从它取 title。
+    只认标题命中，或「正文很短但含 404 字样」——正常页面正文里出现 404 这种数字
+    太常见（编号、标签），绝不能凭正文关键字就判死。
+    """
+    t = (title or '').strip()
+    if not t and page is not None:
+        try:
+            _te = page.css('title')
+            t = (_te[0].text or '').strip() if _te else ''
+        except Exception:
+            t = ''
+    if t and _RE_NOT_FOUND_STRONG.search(t):
+        return True
+    h = html or ''
+    if 0 < len(h) < 3000:
+        if _RE_NOT_FOUND_STRONG.search(h) or _RE_NOT_FOUND_WEAK.search(h):
+            return True
+    return False
+
+
+_RE_BLOCKED = re.compile(
+    r'(access\s*denied|cloudflare\s+to\s+restrict|attention\s+required|just\s+a\s+moment|'
+    r'checking\s+your\s+browser|verify\s+you\s+are\s+human|enable\s+javascript\s+and\s+cookies|'
+    r'访问被拒绝|拒绝访问|人机验证|请稍候\.\.\.)',
+    re.IGNORECASE)
+
+
+def looks_blocked(title='', html='', page=None):
+    """这一页其实是「被拦截 / Cloudflare 挑战 / 拒绝访问」吗？（v4.0.1）
+
+    这类页面同样是 200，还常带一堆推荐位缩略图：照常提取就会把别人的封面
+    当正片存进「Access denied _ xchina.co used Cloudflare to restrict access」这种目录。
+    """
+    t = (title or '').strip()
+    if not t and page is not None:
+        try:
+            _te = page.css('title')
+            t = (_te[0].text or '').strip() if _te else ''
+        except Exception:
+            t = ''
+    if t and _RE_BLOCKED.search(t):
+        return True
+    h = html or ''
+    # 拦截页通常很短；正常相册页都是几百 KB，不会走到这里
+    if 0 < len(h) < 20000 and _RE_BLOCKED.search(h):
+        return True
+    return False
 
 
 def station_page_base(url):
@@ -572,8 +676,95 @@ class PoolSessions:
             cls._sessions.clear()
 
 
-def _pool_get(url, hdrs, timeout, tries=4):
-    """走出口 IP 池；池没就绪返回 None，由调用方回落原通道。"""
+_POOL_REJECT = {}      # host -> 连续「整轮出口都被 CDN 拒」的次数
+_POOL_GIVEUP = {}      # host -> 临时改直连的到期时间戳
+
+
+# ===== v3.1.53：按主机限速 + 站点封禁记忆（防封 IP）=====
+# 站点最敏感的不是「总量」而是「单位时间请求数」：8 线程并发下图片 CDN 能打到
+# 每秒几十个请求，几分钟就把家用 IP 送进黑名单（直连整站回 403
+# "Access from your IP address has been denied"）。同一个 IP 只要节奏像人在翻页，
+# CDN 一般不拦；一旦被拦，换多少机场节点都没用（共享节点比家宽更脏）。
+_RATE_LOCK = threading.Lock()
+_RATE_NEXT = {}        # host -> 下一次允许发起请求的时间戳
+_SITE_BLOCKED = {}     # host -> 站点已明确拒绝本机的到期时间戳
+
+
+def _is_cdn_host(host):
+    h = (host or '').lower()
+    return h.startswith(('img.', 'upload.', 'static.', 'cdn.', 'pic.'))
+
+
+# 界面可调的请求间隔（秒）：page = 站点 HTML，cdn = 图片 CDN（默认是 page 的 1/6）
+_RATE_GAP = {'page': 1.2, 'cdn': 0.20}
+
+
+def set_rate_gap(page_gap):
+    """界面「请求间隔」改了就同步到这里；图片 CDN 按 1/6 取，最少 0.08 秒。"""
+    try:
+        g = max(0.1, min(10.0, float(page_gap)))
+    except Exception:
+        return
+    _RATE_GAP['page'] = g
+    _RATE_GAP['cdn'] = max(0.08, round(g / 6.0, 3))
+
+
+def rate_gap_for(host):
+    """每主机的最小请求间隔（秒）。图片 CDN 可以快，站点页面必须慢。"""
+    return _RATE_GAP['cdn'] if _is_cdn_host(host) else _RATE_GAP['page']
+
+
+def _rate_wait(url):
+    """按主机排队放行，带 ±30% 抖动（固定节奏本身就是反爬特征）。
+
+    锁内 sleep 是有意的：它把「N 个线程一起冲」压成「每 gap 秒放一个」，
+    这正是限速本身，不是性能问题。
+    """
+    try:
+        host = (urllib.parse.urlsplit(url).netloc or '').lower()
+    except Exception:
+        return
+    if not host:
+        return
+    gap = rate_gap_for(host)
+    if gap <= 0:
+        return
+    with _RATE_LOCK:
+        now = time.time()
+        nxt = _RATE_NEXT.get(host, 0)
+        if nxt > now:
+            time.sleep(min(nxt - now, 6.0))
+        _RATE_NEXT[host] = time.time() + gap * (0.7 + random.random() * 0.6)
+_POOL_NOTES = []       # 待输出到日志的熔断说明（由 _drain_pool_notes 取走）
+
+
+def _drain_pool_notes():
+    """取走出口池的熔断提示（供 _download_image_list 收尾打印一次）。"""
+    out = list(_POOL_NOTES)
+    del _POOL_NOTES[:]
+    return out
+
+
+def _pool_get(url, headers, timeout=30, tries=4):
+    """走出口 IP 池；池没就绪 / 池本身出任何异常都返回 None，由调用方回落原通道。
+
+    v3.1.52：整层加了兜底。之前池内部一旦抛异常（实测是后台线程碰 Tk 报
+    「main thread is not in main loop」），异常会一路冒到图片下载循环里，
+    被当成「原图请求异常」→ 直接跳去下缩略图，整帖原图全军覆没。
+    出口池只是「省一次换 IP」的辅助手段，它坏掉绝不该影响能不能下原图。
+    """
+    try:
+        return _pool_get_inner(url, headers, timeout, tries)
+    except Exception as e:
+        try:
+            _POOL_NOTES.append('出口池内部异常（已忽略，回落直连）: %s: %s'
+                               % (type(e).__name__, str(e)[:80]))
+        except Exception:
+            pass
+        return None
+
+
+def _pool_get_inner(url, headers, timeout=30, tries=4):
     try:
         import proxy_pool
     except ImportError:
@@ -582,14 +773,24 @@ def _pool_get(url, hdrs, timeout, tries=4):
     if pool is None or not pool.alive:
         return None
 
+    # v3.1.51：整站出口连续被拒（421/403）时临时改直连，别每张图都白试 4 个节点
+    try:
+        from urllib.parse import urlsplit as _us
+        _host = (_us(url).netloc or '').lower()
+    except Exception:
+        _host = ''
+    if _host and _POOL_GIVEUP.get(_host, 0) > time.time():
+        return None
+
     tried = set()
+    rejected = 0
     for _ in range(tries):
         port = pool.pick()
         if not port or port in tried:
-            return None
+            break
         tried.add(port)
         sess = PoolSessions.get(port)
-        req = dict(hdrs)
+        req = dict(headers)
         if type(sess).__module__.startswith('curl_cffi'):
             req.pop('User-Agent', None)
             req.pop('Accept-Encoding', None)
@@ -607,17 +808,31 @@ def _pool_get(url, hdrs, timeout, tries=4):
         ctype = (r.headers.get('content-type') or '').lower()
         if 'html' in ctype and proxy_pool.looks_denied(r.text[:6000]):
             pool.report(port, False, 'IP 被封')
+            rejected += 1
             continue
-        if r.status_code in (403, 407, 429):
+        # 421 Misdirected Request 实测就是「这个出口被 CDN 拒了」——换出口，别当正常响应返回
+        if r.status_code in (403, 407, 421, 425, 429, 451):
             pool.report(port, False, 'HTTP %s' % r.status_code)
+            rejected += 1
             continue
         pool.report(port, True)
+        if _host:
+            _POOL_REJECT.pop(_host, None)
         return r
+
+    # 一整轮出口都被拒 → 累计 3 次就把该站点临时切成直连（5 分钟）
+    if _host and rejected >= 2:
+        n = _POOL_REJECT.get(_host, 0) + 1
+        _POOL_REJECT[_host] = n
+        if n >= 3:
+            _POOL_GIVEUP[_host] = time.time() + 300
+            _POOL_REJECT.pop(_host, None)
+            _POOL_NOTES.append('%s 的出口连续被拒 %d 轮（421/403）→ 临时改直连 5 分钟' % (_host, n))
     return None
 
 
-def _maybe_bootstrap_pool(resp):
-    """响应像「IP 被封」时，后台把节点拉成 IP 池，下一次请求就能用上。"""
+def _maybe_bootstrap_pool(resp, url=''):
+    """响应像「IP 被封」时：记下这个站点（10 分钟内不再直连白撞），并后台把节点拉成 IP 池。"""
     try:
         import proxy_pool
     except ImportError:
@@ -629,26 +844,62 @@ def _maybe_bootstrap_pool(resp):
             if 'html' in ctype:
                 hit = proxy_pool.looks_denied(resp.text[:6000])
         if hit:
+            try:
+                _h = (urllib.parse.urlsplit(url).netloc or '').lower()
+                if _h and not _is_cdn_host(_h) and _SITE_BLOCKED.get(_h, 0) < time.time():
+                    _SITE_BLOCKED[_h] = time.time() + 600
+                    _POOL_NOTES.append('%s 已拒绝本机直连 → 该站点 10 分钟内只走出口池'
+                                       '（避免继续白撞加重封禁）' % _h)
+            except Exception:
+                pass
             proxy_pool.bootstrap_async()
     except Exception:
         pass
 
 
-def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=True):
+def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=True,
+             pool_first=True, prefer=None):
     """带代理容错 + 会话复用的 GET，返回 requests/curl_cffi 的 Response。
 
     顺序：先直连（避开注册表里的失效代理）→ 直连网络层失败再退回系统代理
     （用户挂着可用代理访问受限站点时仍然能下）。两条都失败时抛出最后一次异常。
     会话优先 curl_cffi（Chrome TLS 指纹，能过 Cloudflare 的托管挑战）。
+
+    pool_first=False：先直连，直连彻底不行才动用出口 IP 池（v3.1.51）。
+    图片 CDN 属于「直连就通、走机场出口反而 421」的那类 —— 实测同一张
+    https://img.xchina01.com/photos2/<id>/0043.jpg 直连 200/472KB，
+    经池里节点请求稳定返回 421 Misdirected Request（出口被 CDN 拒）。
+
+    prefer（v4.0.3）：调用方显式指定通道偏好。
+      'direct' → 直连优先（等同 pool_first=False）
+      'pool'   → 出口池优先（用于直连拿到无效页时的复核重试）
+    机场节点访问 xchina 这类站会随机回 404/421 的「空壳页」，而直连是正常的；
+    反过来直连被站点按 IP 封死时又只有池能过 —— 所以两条通道都要能显式点名。
     """
     import requests
+    if prefer == 'pool':
+        pool_first = True
+    elif prefer == 'direct':
+        pool_first = False
     hdrs = dict(BROWSER_HEADERS if headers is None else headers)
     if referer:
         hdrs.setdefault('Referer', referer)
+    # ⓪-1 限速：同一主机排队放行（v3.1.53）。防封靠节奏，不靠换节点。
+    _rate_wait(url)
+    try:
+        _host_now = (urllib.parse.urlsplit(url).netloc or '').lower()
+    except Exception:
+        _host_now = ''
     # ⓪ 出口 IP 池优先：站点按 IP 硬封时，换一个本地端口就是换一个出口 IP
-    _pooled = _pool_get(url, hdrs, timeout)
-    if _pooled is not None:
-        return _pooled
+    if pool_first:
+        _pooled = _pool_get(url, hdrs, timeout)
+        if _pooled is not None:
+            return _pooled
+    # ⓪' 这个站点刚明确拒过本机 → 别再用直连白撞（每次白撞都会加重封禁）
+    if _host_now and not _is_cdn_host(_host_now) and _SITE_BLOCKED.get(_host_now, 0) > time.time():
+        _pooled = _pool_get(url, hdrs, timeout)
+        if _pooled is not None:
+            return _pooled
 
     modes = HttpSessions.order() if allow_proxy_fallback else (False,)
     # 网络层异常：requests 与 curl_cffi 的都要接住，否则换通道的逻辑失效
@@ -680,18 +931,25 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
             except TypeError:          # 少数后端不接受元组超时
                 resp = sess.get(url, headers=req_hdrs, timeout=timeout, verify=False)
             HttpSessions.mark(use_env_proxy)
-            _maybe_bootstrap_pool(resp)
+            _maybe_bootstrap_pool(resp, url)
             return resp
         except net_errs as e:
             last_exc = e
             continue
-    raise last_exc
+    # v3.1.51：直连/系统代理都没走通，且一开始没用池 → 最后用池兜一次
+    if not pool_first:
+        _pooled = _pool_get(url, hdrs, timeout)
+        if _pooled is not None:
+            return _pooled
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError('所有通道均失败: %s' % url)
 
 
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v3.1.49'
+APP_VERSION = 'v4.0.8'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -1168,6 +1426,14 @@ class ScraplingGrabberGUI:
         except Exception:
             self._log('Scrapling 版本: 未安装')
 
+        # v4.0.2：启动第一屏就报「取页用的 TLS 通道」。
+        # 一旦降级成 python-requests，Cloudflare 站点必然 403（Just a moment…），
+        # 贴日志第一屏就能判断是「被站点拦」还是「识别规则不匹配」。
+        try:
+            self._log('TLS 通道: %s' % self._tls_backend_note())
+        except Exception:
+            pass
+
         # IP 池：把池的状态打进日志面板。平时不启动，只有站点按 IP 封禁时才自动拉起，
         # 用户不需要做任何配置（节点直接读本机 v2rayN 的节点库）
         try:
@@ -1245,6 +1511,7 @@ class ScraplingGrabberGUI:
         self._cfg('Muted.TLabel', foreground=p['muted'])
         self._cfg('Danger.TLabel', foreground=p['danger'])
         self._cfg('Title.TLabel', font=FONT_TITLE, foreground=p['accent'])
+        self._cfg('Strong.TLabel', foreground=p['fg'], font=(UI_FONT, 9, 'bold'))
         self._cfg('Link.TLabel', foreground=p['accent'],
                   font=(UI_FONT, 9, 'underline'))
 
@@ -1526,7 +1793,7 @@ class ScraplingGrabberGUI:
                 has_failed = False
                 for item in self.task_tree.get_children():
                     vals = self.task_tree.item(item, 'values')
-                    if len(vals) > 4 and str(vals[4]) in ('失败', '部分失败'):
+                    if len(vals) > 5 and str(vals[5]) in ('失败', '部分失败'):
                         has_failed = True
                         break
                 self.retry_btn.config(state=('normal' if has_failed else 'disabled'))
@@ -1570,7 +1837,11 @@ class ScraplingGrabberGUI:
         self._dir_remember(self.dir_var.get())
         # 酒馆目录（可在设置里改）
         self.st_dir_var.set(self.cfg.get('sillytavern_dir') or r'L:\SillyTavern-1.11.5整合包\SillyTavern-1.11.5')
-        self.threads_var.set(self.cfg.get('threads', 8))
+        self.threads_var.set(self.cfg.get('threads', 4))
+        try:
+            set_rate_gap(self.cfg.get('req_gap', 1.2))
+        except Exception:
+            pass
         self.timeout_var.set(self.cfg.get('timeout', 15))
         self.smart_filter_var.set(self.cfg.get('smart_filter', True))
         self.download_video_var.set(self.cfg.get('download_video', False))
@@ -1593,6 +1864,14 @@ class ScraplingGrabberGUI:
             self.jpg_quality_var.set(self.cfg.get('jpg_quality', 90))
         if hasattr(self, 'orig_img_var'):
             self.orig_img_var.set(self.cfg.get('orig_img', True))
+        # v4.0.0：两层翻页各自开关（旧键 auto_page / auto_page_max 自动迁移）
+        if hasattr(self, 'web_page_var'):
+            self.web_page_var.set(self.cfg.get('web_page', True))
+        if hasattr(self, 'post_page_var'):
+            self.post_page_var.set(self.cfg.get('post_page', self.cfg.get('auto_page', True)))
+        if hasattr(self, 'post_page_max_var'):
+            self.post_page_max_var.set(int(self.cfg.get('post_page_max',
+                                                       self.cfg.get('auto_page_max', 0)) or 0))
         # AI 过滤设置（v3.1.20：模型列表动态化，不再有内置预设；ai_preset 存的是目录模型名）
         self.ai_filter_var.set(self.cfg.get('ai_filter', False))
         self.ai_prompt_var.set(self.cfg.get('ai_prompt', False))
@@ -1630,12 +1909,15 @@ class ScraplingGrabberGUI:
         self._save_provider_state()
         self.cfg.pop('post_range', None)   # 旧键（单框 "20"/"15-60"）已拆成下面两个
         self.cfg.pop('page_num', None)     # 旧键（单框 "0"/"5"）已拆成 page_range_*
+        self.cfg.pop('auto_page', None)    # v4.0.0：拆成 web_page / post_page
+        self.cfg.pop('auto_page_max', None)
         self.cfg.update({
             'url': self.url_var.get().strip(),
             'save_dir': os.path.normpath(self.dir_var.get().strip()),
             'sillytavern_dir': self.st_dir_var.get().strip() or r'L:\SillyTavern-1.11.5整合包\SillyTavern-1.11.5',
             'save_dirs': list(getattr(self, '_dir_history', [])),
             'threads': self.threads_var.get(),
+            'req_gap': (self.req_gap_var.get() if hasattr(self, 'req_gap_var') else 1.2),
             'timeout': self.timeout_var.get(),
             'smart_filter': self.smart_filter_var.get(),
             'download_video': self.download_video_var.get(),
@@ -1645,6 +1927,11 @@ class ScraplingGrabberGUI:
             'post_range_end': self.post_range_end_var.get(),
             'page_range_start': self.page_range_start_var.get(),
             'page_range_end': self.page_range_end_var.get(),
+            # v4.0.0：网页翻页 / 帖子翻页 两个独立开关 + 各自上限
+            'web_page': (self.web_page_var.get() if hasattr(self, 'web_page_var') else True),
+            'post_page': (self.post_page_var.get() if hasattr(self, 'post_page_var') else True),
+            'post_page_max': (self.post_page_max_var.get()
+                              if hasattr(self, 'post_page_max_var') else 0),
             'min_size': self.min_size_var.get(),
             'dedup': (self.dedup_var.get() if hasattr(self, 'dedup_var') else True),
             'convert_webp': self.convert_webp_var.get(),
@@ -3116,9 +3403,9 @@ class ScraplingGrabberGUI:
         total = success = fail = waiting = downloading = 0
         for item in self.task_tree.get_children():
             vals = self.task_tree.item(item, 'values')
-            if len(vals) > 4:
+            if len(vals) > 5:
                 total += 1
-                status = vals[4]
+                status = vals[5]
                 if status in ('完成', '成功'):
                     success += 1
                 elif status in ('失败', '部分失败'):
@@ -3135,8 +3422,8 @@ class ScraplingGrabberGUI:
         rows = []
         for item in self.task_tree.get_children():
             vals = self.task_tree.item(item, 'values')
-            if len(vals) > 4:
-                rows.append('  %s | %s | %s' % (vals[0], vals[1], vals[4]))
+            if len(vals) > 5:
+                rows.append('  %s | %s | %s' % (vals[0], vals[1], vals[5]))
             if len(rows) >= limit:
                 break
         if not rows:
@@ -4098,16 +4385,14 @@ class ScraplingGrabberGUI:
         self.post_range_end_var = tk.StringVar(value='20')
         ttk.Entry(opt_frame, textvariable=self.post_range_end_var, width=4,
                   style='Row.TEntry').pack(side='left', padx=(1, 10))
-        ttk.Label(opt_frame, text='页码:').pack(side='left')
-        # 起始 / 终止 两个框（v3.1.14 起，原来是单个框填 "0"=不限 / "5"=翻到第5页）
-        self.page_range_start_var = tk.StringVar(value='1')
-        ttk.Entry(opt_frame, textvariable=self.page_range_start_var, width=3,
-                  style='Row.TEntry').pack(side='left', padx=(2, 1))
-        ttk.Label(opt_frame, text='-', style='Muted.TLabel').pack(side='left')
-        self.page_range_end_var = tk.StringVar(value='')   # 留空 = 不限（自动翻到底）
-        ttk.Entry(opt_frame, textvariable=self.page_range_end_var, width=3,
-                  style='Row.TEntry').pack(side='left', padx=(1, 4))
-        ttk.Label(opt_frame, text='空=不限', style='Muted.TLabel').pack(side='left', padx=(0, 10))
+        # ===== v4.0.0：翻页拆成两个独立开关（原来是「页码」+「自动翻页抓全部」，谁也说不清管哪层）=====
+        #   网页翻页 = 列表页第 2、3… 页（收更多帖子）      —— 参数在高级选项「网页翻页 第 N-M 页」
+        #   帖子翻页 = 进帖后第 2、3… 页（抓全一整本相册）  —— 参数在高级选项「帖子翻页 最多 N 页」
+        ttk.Label(opt_frame, text='翻页:').pack(side='left')
+        self.web_page_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_frame, text='网页(列表)', variable=self.web_page_var).pack(side='left', padx=(2, 0))
+        self.post_page_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt_frame, text='帖子(帖内)', variable=self.post_page_var).pack(side='left', padx=(14, 10))
         ttk.Label(opt_frame, text='抓取:').pack(side='left')
         self.render_mode_var = tk.StringVar(value='直连模式')
         render_combo = ttk.Combobox(opt_frame, textvariable=self.render_mode_var, width=13,
@@ -4174,14 +4459,47 @@ class ScraplingGrabberGUI:
         ttk.Checkbutton(adv_a, text='增量扫描', variable=self.incremental_var).pack(side='left', padx=(18, 0))
         self.force_rescan_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(adv_a, text='强制重扫', variable=self.force_rescan_var).pack(side='left', padx=(18, 0))
-        self.auto_page_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(adv_a, text='自动翻页抓全部', variable=self.auto_page_var).pack(side='left', padx=(18, 0))
-        ttk.Label(adv_a, text='最多页:').pack(side='left', padx=(20, 4))
-        self.auto_page_max_var = tk.IntVar(value=100)
-        # v3.1.44：改成以站点分页器为准，这里只是上限；填 0 = 按站点真实页数翻（不设上限）
-        ttk.Spinbox(adv_a, from_=0, to=9999, textvariable=self.auto_page_max_var,
-                    width=5).pack(side='left')
-        ttk.Label(adv_a, text='0=按站点实际页数', foreground='#888').pack(side='left', padx=(6, 0))
+
+        # A2 行（v4.0.0）：两层翻页各管各的参数，界面上不再共用「页码 / 最多页」
+        # 勾掉左边的开关，右边对应的参数框会自动置灰 —— 一眼看出谁管谁
+        adv_a2 = ttk.Frame(adv_frame)
+        adv_a2.pack(fill='x', padx=(10, 10), pady=(8, 0))
+        self._web_page_widgets = []
+        self._post_page_widgets = []
+        ttk.Label(adv_a2, text='网页翻页', style='Strong.TLabel').pack(side='left')
+        ttk.Label(adv_a2, text='第', style='Muted.TLabel').pack(side='left', padx=(6, 0))
+        self.page_range_start_var = tk.StringVar(value='1')
+        _w1 = ttk.Entry(adv_a2, textvariable=self.page_range_start_var, width=3, style='Row.TEntry')
+        _w1.pack(side='left', padx=(2, 1))
+        ttk.Label(adv_a2, text='-', style='Muted.TLabel').pack(side='left')
+        self.page_range_end_var = tk.StringVar(value='')   # 留空 = 翻到没有下一页
+        _w2 = ttk.Entry(adv_a2, textvariable=self.page_range_end_var, width=3, style='Row.TEntry')
+        _w2.pack(side='left', padx=(1, 2))
+        ttk.Label(adv_a2, text='页（止空=到底）', style='Muted.TLabel').pack(side='left')
+        self._web_page_widgets += [_w1, _w2]
+        ttk.Separator(adv_a2, orient='vertical').pack(side='left', fill='y', padx=14)
+        ttk.Label(adv_a2, text='帖子翻页', style='Strong.TLabel').pack(side='left')
+        ttk.Label(adv_a2, text='最多', style='Muted.TLabel').pack(side='left', padx=(6, 0))
+        self.post_page_max_var = tk.IntVar(value=0)
+        # 0 = 按站点分页器的真实页数翻；填正数就是硬上限
+        _w3 = ttk.Spinbox(adv_a2, from_=0, to=9999, textvariable=self.post_page_max_var, width=5)
+        _w3.pack(side='left', padx=(2, 2))
+        ttk.Label(adv_a2, text='页（0=按站点实际页数）', style='Muted.TLabel').pack(side='left')
+        self._post_page_widgets.append(_w3)
+
+        def _sync_page_state(*_a):
+            try:
+                _sw = 'normal' if self.web_page_var.get() else 'disabled'
+                _sp = 'normal' if self.post_page_var.get() else 'disabled'
+                for _x in self._web_page_widgets:
+                    _x.configure(state=_sw)
+                for _x in self._post_page_widgets:
+                    _x.configure(state=_sp)
+            except Exception:
+                pass
+        self.web_page_var.trace_add('write', _sync_page_state)
+        self.post_page_var.trace_add('write', _sync_page_state)
+        _sync_page_state()
         # B 行：AI 选项（开关一排）
         adv_b = ttk.Frame(adv_frame)
         adv_b.pack(fill='x', padx=(10, 10), pady=(10, 0))
@@ -4220,9 +4538,10 @@ class ScraplingGrabberGUI:
         # C 行：格式转换与性能
         adv_c = ttk.Frame(adv_frame)
         adv_c.pack(fill='x', padx=(10, 10), pady=(10, 0))
-        # 抓取原图：页面只给缩略图时改猜同目录原图地址（0001_600x0.webp → 0001.jpg），猜不到自动回退
+        # 抓取原图（v3.1.52）：页面只给缩略图时改猜同目录原图地址（0001_600x0.webp → 0001.jpg）。
+        # 猜不到就跳过这张，**不再回退下载缩略图**（20~40KB 的小图留着没意义）。
         self.orig_img_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(adv_c, text='抓取原图', variable=self.orig_img_var).pack(side='left')
+        ttk.Checkbutton(adv_c, text='只存原图(跳过缩略图)', variable=self.orig_img_var).pack(side='left')
         self.convert_webp_var = tk.BooleanVar(value=False)
         ttk.Checkbutton(adv_c, text='WEBP转JPG', variable=self.convert_webp_var).pack(side='left', padx=(18, 0))
         self.convert_avif_var = tk.BooleanVar(value=False)
@@ -4236,9 +4555,21 @@ class ScraplingGrabberGUI:
         # v3.1.39：按内容哈希去重（跨相册、跨次运行都认）
         self.dedup_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(adv_c, text='相同内容只留一份', variable=self.dedup_var).pack(side='left', padx=(14, 0))
+        # v3.1.53：默认线程从 8 降到 4 —— 8 线程无间隔会让图片 CDN 打到每秒几十个请求，
+        # 家用 IP 几分钟就被站点整站 403。配合 http_get 里的按主机限速，4 线程已够快。
         ttk.Label(adv_c, text='线程:').pack(side='left', padx=(18, 4))
-        self.threads_var = tk.IntVar(value=8)
-        ttk.Spinbox(adv_c, from_=1, to=32, textvariable=self.threads_var, width=4).pack(side='left')
+        self.threads_var = tk.IntVar(value=4)
+        ttk.Spinbox(adv_c, from_=1, to=16, textvariable=self.threads_var, width=4).pack(side='left')
+        ttk.Label(adv_c, text='(越高越易封IP)', style='Muted.TLabel').pack(side='left', padx=(4, 0))
+        # v3.1.53：请求间隔（站点页面）。图片 CDN 自动按 1/6 取，避免一屏图刷太快被封。
+        ttk.Label(adv_c, text='间隔:').pack(side='left', padx=(14, 4))
+        self.req_gap_var = tk.DoubleVar(value=1.2)
+        _gap_sp = ttk.Spinbox(adv_c, from_=0.1, to=5.0, increment=0.1,
+                              textvariable=self.req_gap_var, width=5,
+                              command=lambda: set_rate_gap(self.req_gap_var.get()))
+        _gap_sp.pack(side='left')
+        _gap_sp.bind('<FocusOut>', lambda e: set_rate_gap(self.req_gap_var.get()))
+        ttk.Label(adv_c, text='秒/页', style='Muted.TLabel').pack(side='left', padx=(4, 0))
         ttk.Label(adv_c, text='超时:').pack(side='left', padx=(18, 4))
         self.timeout_var = tk.IntVar(value=15)
         ttk.Spinbox(adv_c, from_=5, to=60, textvariable=self.timeout_var, width=4).pack(side='left')
@@ -4309,7 +4640,8 @@ class ScraplingGrabberGUI:
         # 任务列表表格
         tree_frame = ttk.Frame(task_frame)
         tree_frame.pack(fill='both', expand=True)
-        cols = ('no', 'title', 'progress', 'speed', 'status', 'save_dir', 'url')
+        # v4.0.7：进度拆成「图片进度 / 视频进度」两列（隐藏列 save_dir/url 仍在最后）
+        cols = ('no', 'title', 'progress', 'video_progress', 'speed', 'status', 'save_dir', 'url')
         self.task_tree = ttk.Treeview(tree_frame, columns=cols, show='headings', height=6)
         self.task_tree.heading('no', text='序号')
         # 序号列点击排序
@@ -4331,7 +4663,8 @@ class ScraplingGrabberGUI:
                 self.task_tree.move(item, '', idx)
         self.task_tree.heading('no', command=sort_by_no)
         self.task_tree.heading('title', text='帖子标题')
-        self.task_tree.heading('progress', text='进度')
+        self.task_tree.heading('progress', text='图片进度')
+        self.task_tree.heading('video_progress', text='视频进度')
         self.task_tree.heading('speed', text='速度')
         self.task_tree.heading('status', text='状态')
         # 状态列点击排序
@@ -4357,7 +4690,8 @@ class ScraplingGrabberGUI:
         self.task_tree.heading('status', command=sort_by_status)
         self.task_tree.column('no', width=35, anchor='center')
         self.task_tree.column('title', width=500, anchor='w')
-        self.task_tree.column('progress', width=70, anchor='center')
+        self.task_tree.column('progress', width=72, anchor='center')
+        self.task_tree.column('video_progress', width=72, anchor='center')
         self.task_tree.column('speed', width=70, anchor='center')
         self.task_tree.column('status', width=70, anchor='center')
         self.task_tree.heading('save_dir', text='保存目录')
@@ -4436,10 +4770,10 @@ class ScraplingGrabberGUI:
         selected = self.task_tree.selection()
         if selected:
             values = self.task_tree.item(selected[0], 'values')
-            # 优先从隐藏的url列（索引6）获取URL，如果没有则从第二列（索引1）获取
+            # 优先从隐藏的url列（索引7）获取URL，如果没有则从第二列（索引1）获取
             url = ''
-            if len(values) > 6 and values[6]:
-                url = values[6]
+            if len(values) > 7 and values[7]:
+                url = values[7]
             elif len(values) > 1 and values[1]:
                 url = values[1]
             if url:
@@ -4451,10 +4785,10 @@ class ScraplingGrabberGUI:
         selected = self.task_tree.selection()
         if selected:
             values = self.task_tree.item(selected[0], 'values')
-            # 优先从隐藏的url列（索引6）获取URL，如果没有则从第二列（索引1）获取
+            # 优先从隐藏的url列（索引7）获取URL，如果没有则从第二列（索引1）获取
             url = ''
-            if len(values) > 6 and values[6]:
-                url = values[6]
+            if len(values) > 7 and values[7]:
+                url = values[7]
             elif len(values) > 1 and values[1]:
                 url = values[1]
             if url:
@@ -4549,9 +4883,9 @@ class ScraplingGrabberGUI:
         total_speed = 0.0
         for item in self.task_tree.get_children():
             vals = self.task_tree.item(item, 'values')
-            if len(vals) > 4:
+            if len(vals) > 5:
                 total += 1
-                status = vals[4]
+                status = vals[5]
                 if status in ('完成', '成功'):
                     success += 1
                 elif status in ('失败', '部分失败'):
@@ -4561,8 +4895,8 @@ class ScraplingGrabberGUI:
                 elif '下载中' in status or '抓取中' in status:
                     downloading += 1
                     # 只计算当前正在下载的任务的速度
-                    if len(vals) > 3 and vals[3]:
-                        speed_str = str(vals[3])
+                    if len(vals) > 4 and vals[4]:
+                        speed_str = str(vals[4])
                         try:
                             if 'KB/s' in speed_str:
                                 speed_val = float(speed_str.replace('KB/s', '').strip())
@@ -4815,8 +5149,8 @@ class ScraplingGrabberGUI:
             selected = self.task_tree.selection()
             if selected:
                 vals = self.task_tree.item(selected[0], 'values')
-                if len(vals) > 5 and str(vals[5]).strip():
-                    d = str(vals[5]).strip()
+                if len(vals) > 6 and str(vals[6]).strip():
+                    d = str(vals[6]).strip()
         except Exception:
             pass
         if not d:
@@ -7344,6 +7678,28 @@ class ScraplingGrabberGUI:
 
     def _start_crawl(self):
         """开始抓取"""
+        # v3.1.53：把界面上「请求间隔」同步到限速器（Spinbox 直接输入不走 command 时也能生效）
+        try:
+            set_rate_gap(self.req_gap_var.get())
+            self._log('限速: 页面 %.1f 秒/请求，图片 CDN %.2f 秒/张（线程 %d）'
+                      % (_RATE_GAP['page'], _RATE_GAP['cdn'], self.threads_var.get()))
+        except Exception:
+            pass
+        # v4.0.2：把 TLS 通道打在启动日志第一屏。降级成 python-requests 时
+        # Cloudflare 站点必然 403（「Just a moment…」），一眼能看出不是规则问题。
+        try:
+            self._log('TLS 通道: %s' % self._tls_backend_note())
+        except Exception:
+            pass
+        try:
+            _w = '开' if self.web_page_var.get() else '关'
+            _p = '开' if self.post_page_var.get() else '关'
+            self._log('翻页: 网页(列表)=%s [第 %s-%s 页]   帖子(帖内)=%s [最多 %s 页]'
+                      % (_w, self.page_range_start_var.get() or '1',
+                         self.page_range_end_var.get() or '到底',
+                         _p, self.post_page_max_var.get()))
+        except Exception:
+            pass
         # 清空任务列表
         for item in self.task_tree.get_children():
             self.task_tree.delete(item)
@@ -7474,6 +7830,39 @@ class ScraplingGrabberGUI:
         # 启用开始按钮
         if hasattr(self, 'start_btn'):
             self.start_btn.config(state='normal')
+
+    @staticmethod
+    def _tls_backend_note():
+        """当前取页用的 TLS 通道。curl_cffi 不可用时说明为什么（正常应始终是 curl_cffi）。"""
+        try:
+            import curl_cffi as _cc
+            return 'curl_cffi %s（Chrome 指纹，可过 Cloudflare）' % getattr(_cc, '__version__', '?')
+        except Exception as _e:
+            return ('python-requests（【降级】curl_cffi 不可用: %s）'
+                    '—— Cloudflare 站点会返回 403 挑战页，请改用「浏览器模式」'
+                    % str(_e).replace('\n', ' ')[:110])
+
+    @staticmethod
+    def _html_looks_invalid(html):
+        """这页内容是不是「空壳页 / 假 404 / 拦截页」，值得换个通道复核一次？（v4.0.3）
+
+        实测同一条 URL、同一台机器：
+          直连      → 200，76,000+ 字节，标题「模特：谢小蒽 - 第 4 页」
+          机场节点  → 200，1,128 字节，标题「Access from your IP address has been denied.」
+        或  200，1,500 字节，标题「页面不存在 - 小黄书 xChina」
+        状态码一样是 200，只能靠体积和标题分辨。真页面几十上百 KB，假页永远 1~2KB。
+        """
+        h = html or ''
+        if len(h) < 3000:
+            return True
+        try:
+            m = re.search(r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+            t = (m.group(1).strip() if m else '')
+        except Exception:
+            t = ''
+        if t and (_RE_NOT_FOUND_STRONG.search(t) or _RE_BLOCKED.search(t)):
+            return True
+        return False
 
     def _fetch_page(self, url, timeout=15, page_follow=True):
         """抓取网页，支持直连、浏览器渲染、CDP浏览器模式，返回 (html, page)
@@ -7803,29 +8192,24 @@ class ScraplingGrabberGUI:
                         try:
                             if not page_follow:
                                 self._log('站内翻页: 本层不翻（列表页翻页由外层循环按「页码」负责）')
-                            elif not (getattr(self, 'auto_page_var', None) and self.auto_page_var.get()):
+                            elif not (getattr(self, 'post_page_var', None) and self.post_page_var.get()):
                                 # v3.1.34：以前这里什么都不打，用户只看到"只抓了第一页"却不知原因
-                                self._log('站内翻页: 「自动翻页抓全部」未勾选 → 本帖只抓第 1 页。'
-                                          '要翻页请到 高级选项 勾选它（并设「最多页」）')
-                            elif getattr(self, 'auto_page_var', None) and self.auto_page_var.get():
+                                self._log('帖子翻页: 未勾选 → 本帖只抓第 1 页'
+                                          '（要抓全整本相册，勾上「翻页: 帖子(帖内)」）')
+                            elif getattr(self, 'post_page_var', None) and self.post_page_var.get():
                                 base = station_page_base(url)
                                 seen = set(self._cdp_direct_urls)
                                 try:
-                                    _maxp = int(self.auto_page_max_var.get())
+                                    _maxp = int(self.post_page_max_var.get())
                                 except Exception:
-                                    _maxp = 100
-                                _pend = self._page_range_values()[1]
-                                _cap = station_page_cap(_maxp, _pend)
+                                    _maxp = 0
+                                _cap = station_page_cap(_maxp)
                                 if _cap < 2:
-                                    self._log('站内翻页: 上限为 %d 页（页码终止=%d、最多页=%d），本帖只抓第 1 页'
-                                              % (_cap, _pend, _maxp))
-                                elif _pend > 0:
-                                    self._log('站内翻页: 第 2-%d 页（页码终止 %d 与最多页 %d 取小）'
-                                              % (_cap, _pend, _maxp))
+                                    self._log('帖子翻页: 上限为 %d 页 → 本帖只抓第 1 页' % _cap)
                                 elif _maxp <= 0:
-                                    self._log('站内翻页: 最多页不限 → 逐页翻到没有新图为止（兜底上限 %d 页）' % _cap)
+                                    self._log('帖子翻页: 最多页不限 → 逐页翻到没有下一页为止（兜底 %d 页）' % _cap)
                                 else:
-                                    self._log('站内翻页: 第 2-%d 页（页码终止留空，只受「最多页」控制）' % _cap)
+                                    self._log('帖子翻页: 第 2-%d 页（按「帖子翻页 最多页」）' % _cap)
                                 # ===== v3.1.46：让翻页自己判断「到头了」=====
                                 # 旧逻辑只问「这一页有没有新 URL」。相册页底部永远挂着推荐位/广告，
                                 # 每刷一次都能凑出 3-5 张「新图」→ 新增恒 > 0 → 一路翻到兜底上限，
@@ -7862,6 +8246,7 @@ class ScraplingGrabberGUI:
                                         _forms = [x for x in _forms if x[0] == _ok_form]
                                     added, used = 0, None
                                     _landed = 0      # 这一页实际停在第几页（0 = 页面没报页码）
+                                    _hit_404 = False # v4.0.0：这一页是「页面不存在」→ 本轮结束
                                     for ci, (_fname, nxt) in enumerate(_forms):
                                         self._log('站内翻页: 第 %d 页 试%d %s' % (n, ci + 1, nxt))
                                         send_cdp(210 + n * 3 + ci, 'Page.navigate', {'url': nxt})
@@ -7885,6 +8270,11 @@ class ScraplingGrabberGUI:
                                                       % (pv.get('t'), pv.get('n'), pv.get('h'), pv.get('u')))
                                         except Exception:
                                             pass
+                                        # ⓪ v4.0.0：这一页是「页面不存在 / 404」→ 本帖已到头，
+                                        # 立刻停止帖子翻页（以前会继续按 /N 硬翻，抓回一堆推荐位广告）
+                                        if looks_not_found(str(pv.get('t') or '')):
+                                            _hit_404 = True
+                                            break
                                         # ① 页码自证：地址/标题里的页码必须真的等于 n，否则这个地址是死路
                                         _landed = (url_page_no(str(pv.get('u') or ''))
                                                    or title_page_no(str(pv.get('t') or '')))
@@ -7911,9 +8301,16 @@ class ScraplingGrabberGUI:
                                             used = nxt
                                             _ok_form = _ok_form or _fname
                                             break
+                                    if _hit_404:
+                                        self._log('  第 %d 页返回「页面不存在」→ 本帖到头，停止帖子翻页' % n)
+                                        break
                                     self._log('  第 %d 页新增 %d 张，累计 %d 张%s'
                                               % (n, added, len(self._cdp_direct_urls),
                                                  ('（用 %s）' % used) if used else ''))
+                                    # v3.1.50：帖内翻页很慢（每页 4 个地址形式 × 8 秒等待），
+                                    # 任务行得能看到翻到第几页、攒到多少张
+                                    self._live_status(progress='第 %d 页 · %d 张'
+                                                               % (n, len(self._cdp_direct_urls)))
                                     # ③ 到头判定（三条，任一成立就收手，不再靠「最多页」硬翻）
                                     if _landed and _landed < n:
                                         _dead += 1
@@ -8073,7 +8470,7 @@ class ScraplingGrabberGUI:
         else:
             import requests
             import re
-            resp = http_get(url, headers=BROWSER_HEADERS, timeout=timeout)
+            resp = http_get(url, headers=BROWSER_HEADERS, timeout=timeout, prefer='direct')
             # 优先从HTML meta标签中提取编码
             html_content = resp.content
             detected_encoding = None
@@ -8084,9 +8481,19 @@ class ScraplingGrabberGUI:
                     detected_encoding = meta_match.group(1).decode('ascii', errors='ignore')
             except Exception:
                 pass
-            # 如果没有检测到，使用requests的自动检测
+            # 如果没有检测到，使用响应自身的编码推断
             if not detected_encoding:
-                detected_encoding = resp.apparent_encoding
+                # v4.0.2：curl_cffi 的 Response 没有 apparent_encoding（只有 charset_encoding），
+                # 这里直接取属性会抛 AttributeError —— 而它就长在 _fetch_page 里，
+                # 异常一路冒到「抓取失败」，表现是直连模式一条帖子都拿不到。
+                for _enc_attr in ('apparent_encoding', 'charset_encoding', 'encoding'):
+                    try:
+                        _ev = getattr(resp, _enc_attr, None)
+                    except Exception:
+                        _ev = None
+                    if _ev:
+                        detected_encoding = _ev
+                        break
             # 对于中文网站，优先尝试GBK
             if detected_encoding and detected_encoding.lower() in ('iso-8859-1', 'windows-1252', 'ascii'):
                 detected_encoding = 'gbk'
@@ -8101,6 +8508,60 @@ class ScraplingGrabberGUI:
                     html = html_content.decode('gbk', errors='replace')
                 except Exception:
                     html = resp.text
+            # ===== v4.0.3：直连拿到「假 404 / 空壳页」时，换出口池复核一次 =====
+            # 实测 xchina 上同一页：直连 200 / 76KB（正常），机场节点回 200 / 1.1KB
+            # 「页面不存在」——单看状态码分辨不出来。程序之前信了假页，于是
+            #   · 列表页判「到底」→ 整个列表停止翻页（96 套只收 69 套）
+            #   · 相册页判 404 → 整条帖子跳过（《浴室》116P+4V 就这么没的）
+            # 这里只做「更长的那个胜出」：真 404 页通常只有 1~2KB，真实页几十上百 KB。
+            if self._html_looks_invalid(html):
+                _h2 = ''
+                try:
+                    self._log('  直连拿到疑似无效页（%d 字节），换出口池复核...' % len(html or ''))
+                    _r2 = http_get(url, headers=BROWSER_HEADERS, timeout=timeout, prefer='pool')
+                    _c2 = _r2.content
+                    _e2 = None
+                    try:
+                        _m2 = re.search(r'charset=["\']?([\w-]+)',
+                                        (_c2[:2000] or b'').decode('ascii', errors='ignore'), re.I)
+                        if _m2:
+                            _e2 = _m2.group(1).decode('ascii', errors='ignore')
+                    except Exception:
+                        pass
+                    if not _e2:
+                        for _a2 in ('apparent_encoding', 'charset_encoding', 'encoding'):
+                            try:
+                                _e2 = getattr(_r2, _a2, None)
+                            except Exception:
+                                _e2 = None
+                            if _e2:
+                                break
+                    if _e2 and str(_e2).lower() in ('iso-8859-1', 'windows-1252', 'ascii'):
+                        _e2 = 'gbk'
+                    try:
+                        _h2 = (_c2 or b'').decode(_e2 or 'utf-8', errors='replace')
+                    except Exception:
+                        _h2 = _r2.text or ''
+                except Exception as _ex:
+                    self._log('  出口池复核失败: %s' % str(_ex)[:90])
+                if _h2 and len(_h2) > len(html or ''):
+                    self._log('  复核拿到有效页（%d 字节），采纳' % len(_h2))
+                    html = _h2
+        # v4.0.2：拿到的是 Cloudflare 挑战页 / 访问被拒页时，立刻给明确原因。
+        # 以前这种页面会一路走成「识别 0 个帖子 → 回退单页 → 建 untitled 空目录」，
+        # 用户只看到 0，不知道是「被拦了」还是「规则不匹配」。
+        try:
+            _tm = re.search(r'<title[^>]*>(.*?)</title>', html or '', re.S | re.I)
+            _pt = _tm.group(1).strip() if _tm else ''
+        except Exception:
+            _pt = ''
+        if looks_blocked(_pt, html or ''):
+            raise RuntimeError(
+                '被站点拦截（标题「%s」，HTTP %s）→ 当前 TLS 通道: %s。'
+                '直连拿不到页面时请改用「浏览器模式」'
+                % (_pt[:40] or '无标题',
+                   getattr(locals().get('resp', None), 'status_code', '?'),
+                   self._tls_backend_note()))
         from scrapling import Selector
         page = Selector(html)
         return html, page
@@ -8165,7 +8626,20 @@ class ScraplingGrabberGUI:
         def _clean(lst, tag):
             kept, dropped = [], []
             for _u in lst:
-                (kept if self._is_post_url(_u, base_url) else dropped).append(_u)
+                if self._is_post_url(_u, base_url):
+                    kept.append(self._post_base_url(_u))   # v4.0.1：第 N 页折回相册首页
+                else:
+                    dropped.append(_u)
+            # 折回之后可能撞车（/photo/<id> 与 /photo/<id>/4 是同一条），这里去重
+            _uni, _seen_u = [], set()
+            for _u in kept:
+                if _u not in _seen_u:
+                    _seen_u.add(_u)
+                    _uni.append(_u)
+            if len(_uni) != len(kept):
+                self._log('帖子识别: %d 条「第 N 页」链接已折回相册首页（重复条目合并）'
+                          % (len(kept) - len(_uni)))
+            kept = _uni
             if dropped:
                 self._log('帖子识别: 丢弃 %d 个非帖子链接（排序/聚合页/镜像），保留 %d 个'
                           % (len(dropped), len(kept)))
@@ -8256,6 +8730,84 @@ class ScraplingGrabberGUI:
             out = pick(2)   # 列表页只有 2 个条目时也认
         return out
 
+    # ===== v3.1.50：任务列表「活任务」行 =====
+    # 背景：v3.1.45 起「起始网址是相册详情页」会转成单帖抓取，而单帖 / 回退抓取这条
+    # 路径从来不往任务列表插行 —— 界面就是「共0个 | 成功0 | 失败0 …」，日志在飞、
+    # 列表全空，看着像什么都没干。这里统一给「当前这条」一个可见行。
+    def _tl_task(self, task_id=None, clear=False):
+        """线程本地的「当前任务行」：全站模式是多线程并发，不能放进 self 里。"""
+        import threading as _th
+        if not hasattr(self, '_tl_local'):
+            self._tl_local = _th.local()
+        if clear:
+            self._tl_local.task_id = None
+        elif task_id is not None:
+            self._tl_local.task_id = task_id
+        return getattr(self._tl_local, 'task_id', None)
+
+    def _live_status(self, progress=None, status=None, title=None):
+        """更新线程当前任务行的进度/状态（没有当前行就静默跳过）。"""
+        tid = self._tl_task()
+        if not tid:
+            return
+        kw = {}
+        if progress is not None:
+            kw['progress'] = progress
+        if status is not None:
+            kw['status'] = status
+        if title is not None:
+            kw['title'] = title
+        if not kw:
+            return
+        try:
+            if self.task_tree.exists(tid):
+                self._update_task(tid, **kw)
+        except Exception:
+            pass
+
+    def _live_task(self, url, status='抓取中', title=''):
+        """拿（必要时新建）当前这条的可见任务行。同一 URL 复用，换 URL 才新建。"""
+        tid = getattr(self, '_live_task_id', None)
+        try:
+            if tid is not None and self.task_tree.exists(tid):
+                cur = self.task_tree.item(tid, 'values')
+                cur_url = cur[7] if len(cur) > 7 else ''
+                if not cur_url or cur_url == url:
+                    self.task_tree.set(tid, 'url', url)
+                    self.task_tree.set(tid, 'progress', '0/0')
+                    self.task_tree.set(tid, 'video_progress', '0/0')
+                    self.task_tree.set(tid, 'speed', '0 KB/s')
+                    self.task_tree.set(tid, 'status', status)
+                    if title:
+                        self.task_tree.set(tid, 'title', title)
+                    self._update_task_stat()
+                    return tid
+        except Exception:
+            pass
+        try:
+            no = len(self.task_tree.get_children()) + 1
+            tid = self.task_tree.insert('', 'end', values=(
+                no, title or url, '0/0', '0/0', '0 KB/s', status, '', url))
+            self._live_task_id = tid
+            try:
+                self.task_tree.see(tid)
+            except Exception:
+                pass
+            self._update_task_stat()
+            return tid
+        except Exception:
+            return None
+
+    def _drop_live_task(self):
+        """真实任务行即将入表时，撤掉占位行（否则统计里多算一个）。"""
+        tid = getattr(self, '_live_task_id', None)
+        try:
+            if tid is not None and self.task_tree.exists(tid):
+                self.task_tree.delete(tid)
+        except Exception:
+            pass
+        self._live_task_id = None
+
     def _update_task(self, task_id, **kwargs):
         """更新任务列表"""
         try:
@@ -8263,16 +8815,18 @@ class ScraplingGrabberGUI:
             for key, val in kwargs.items():
                 if key == 'progress':
                     values[2] = val
-                elif key == 'speed':
+                elif key == 'video_progress':
                     values[3] = val
-                elif key == 'status':
+                elif key == 'speed':
                     values[4] = val
+                elif key == 'status':
+                    values[5] = val
                 elif key == 'title':
                     values[1] = val
                 elif key == 'save_dir':
-                    values[5] = val
-                elif key == 'url':
                     values[6] = val
+                elif key == 'url':
+                    values[7] = val
             self.task_tree.item(task_id, values=values)
             # 更新任务统计
             self._update_task_stat()
@@ -8288,7 +8842,7 @@ class ScraplingGrabberGUI:
         failed_tasks = []
         for item in self.task_tree.get_children():
             vals = self.task_tree.item(item, 'values')
-            status = vals[4] if len(vals) > 4 else ''
+            status = vals[5] if len(vals) > 5 else ''
             # 重试"失败"和"部分失败"的任务
             if status in ('失败', '部分失败'):
                 failed_tasks.append((item, vals))
@@ -8302,18 +8856,19 @@ class ScraplingGrabberGUI:
         # 收集失败任务的URL
         retry_urls = []
         for item, vals in failed_tasks:
-            # 优先从隐藏的url列（索引6）获取URL，如果没有则从第二列（索引1）获取
+            # 优先从隐藏的url列（索引7）获取URL，如果没有则从第二列（索引1）获取
             url = ''
-            if len(vals) > 6 and vals[6]:
-                url = vals[6]
+            if len(vals) > 7 and vals[7]:
+                url = vals[7]
             elif len(vals) > 1 and vals[1]:
                 url = vals[1]
             if url and url.startswith('http'):
                 retry_urls.append(url)
                 # 重置任务状态（保留所有列）
-                save_dir = vals[5] if len(vals) > 5 else ''
-                post_url = vals[6] if len(vals) > 6 else url
-                self.task_tree.item(item, values=(vals[0], vals[1], '0/0', '0 KB/s', '等待', save_dir, post_url))
+                save_dir = vals[6] if len(vals) > 6 else ''
+                post_url = vals[7] if len(vals) > 7 else url
+                self.task_tree.item(item, values=(vals[0], vals[1], '0/0', '0/0',
+                                                   '0 KB/s', '等待', save_dir, post_url))
 
         if not retry_urls:
             self._log('没有找到有效的任务URL')
@@ -8581,6 +9136,17 @@ class ScraplingGrabberGUI:
             '--disable-gpu-compositing',
             '--disable-backgrounding-occluded-windows',
             '--disable-renderer-backgrounding',
+            # ===== v4.0.4：调试浏览器绕开系统代理 + 忽略证书错误 =====
+            # 现象：打开 xchina01.com 弹「你的连接不是专用连接 / 证书来自 jsdelivr.net」。
+            # 本机 DNS 解析 xchina01.com 是 104.21.62.212 / 172.67.139.87（Cloudflare，正确），
+            # jsdelivr 走的是 151.101.x.x（Fastly）—— 完全不是同一批 IP。也就是说请求被
+            # 系统代理（注册表 127.0.0.1:10819）按规则错误分流到了 jsdelivr 的 CDN，
+            # 服务器回的是它自己的证书，域名对不上 → ERR_CERT_COMMON_NAME_INVALID。
+            # 程序的直连通道 trust_env=False 本来就不吃这个代理，所以「直连能抓、浏览器打不开」。
+            # ① --no-proxy-server：让调试浏览器也走直连，从根上绕开错误分流；
+            # ② --ignore-certificate-errors：万一出口仍被中间人，至少不弹窗挡住导航。
+            '--no-proxy-server',
+            '--ignore-certificate-errors',
             '--user-data-dir=%s' % user_data_dir,
         ]
 
@@ -8988,6 +9554,9 @@ class ScraplingGrabberGUI:
         # 清空任务列表
         for item in self.task_tree.get_children():
             self.task_tree.delete(item)
+        # v3.1.50：上一轮的「活任务」指针一并清掉
+        self._live_task_id = None
+        self._tl_task(clear=True)
 
         if grab_mode == '全站':
             self._crawl_whole_site(url, save_dir, max_threads, timeout, post_range, min_size)
@@ -9122,7 +9691,7 @@ class ScraplingGrabberGUI:
              （注意：分页条往往只渲染首尾几页，所以必须取最大值，不能数链接个数）
           2. 第 2..N 页逐页抓取、合并去重；各页图片照常走原图升级
           3. 连续 2 页拿不到新图就停（没新的就停止），另有「最多页」上限兜底
-        受「自动翻页抓全部」(auto_page_var) 控制；CDP 浏览器模式在 _fetch_page 内已翻过，这里跳过。
+        受「自动翻页抓全部」(post_page_var) 控制；CDP 浏览器模式在 _fetch_page 内已翻过，这里跳过。
         返回合并后的图片列表。
         """
         import re
@@ -9130,7 +9699,7 @@ class ScraplingGrabberGUI:
         try:
             if not img_urls:
                 return img_urls
-            # CDP 模式：_fetch_page 内部已按 auto_page_var 翻过页，避免翻两遍
+            # CDP 模式：_fetch_page 内部已按 post_page_var 翻过页，避免翻两遍
             try:
                 if self.render_mode_var.get() == '浏览器模式(CDP)':
                     return img_urls
@@ -9181,26 +9750,23 @@ class ScraplingGrabberGUI:
                     return '%s://%s%s/%d' % (sp0.scheme, sp0.netloc, cur_dir.rstrip('/'), n)
                 return '%s://%s%s%d.html' % (sp0.scheme, sp0.netloc, cur_dir, n)
             # 确认本页还有后续页，此时才提示开关状态，免得用户以为抓全了
-            if not (getattr(self, 'auto_page_var', None) and self.auto_page_var.get()):
-                self._log('  本页还有 %d 页（共 %d 页），站内翻页未启用（高级选项 → 自动翻页抓全部）'
-                          % (maxp - 1, maxp))
+            if not (getattr(self, 'post_page_var', None) and self.post_page_var.get()):
+                self._log('  本页还有 %d 页（共 %d 页），帖子翻页未启用 → 只抓第 1 页'
+                          '（勾「翻页: 帖子(帖内)」才继续）' % (maxp - 1, maxp))
                 return img_urls
             try:
-                limit = int(self.auto_page_max_var.get())
+                limit = int(self.post_page_max_var.get())
             except Exception:
-                limit = 100
-            # v3.1.44：「最多页」填 0 = 按站点分页器的真实页数翻（原来 100 是硬顶，超长帖会被截断）
-            if limit <= 0:
-                limit = 9999
-            # 「页码」终止页同样当站内翻页上限（v3.1.15，与 CDP 模式一个口径）
-            limit = station_page_cap(limit, self._page_range_values()[1])
+                limit = 0
+            # v4.0.0：只受「帖子翻页 最多页」控制（0 = 按站点分页器的真实页数，不再叠加列表页码）
+            limit = station_page_cap(limit)
             real_pages = maxp
             maxp = min(maxp, max(limit, 2))
             if maxp < real_pages:
-                self._log('  站内翻页: 本帖共 %d 页，「最多页」限到 %d 页（第 %d 页起不抓）'
+                self._log('  帖子翻页: 本帖共 %d 页，「最多页」限到 %d 页（第 %d 页起不抓）'
                           % (real_pages, maxp, maxp + 1))
             else:
-                self._log('  站内翻页: 本帖共 %d 页，继续抓第 2-%d 页...' % (maxp, maxp))
+                self._log('  帖子翻页: 本帖共 %d 页，继续抓第 2-%d 页...' % (maxp, maxp))
             # 本相册编号：后面每页都拿它校验，防止「翻出本相册」而抓到列表页/推荐位的图
             try:
                 _album0 = (_site_rules.album_info(html0, base_url) or {}).get('album') or ''
@@ -9225,9 +9791,9 @@ class ScraplingGrabberGUI:
                         _t = (_te[0].text or '') if _te else ''
                     except Exception:
                         _t = ''
-                    if '页面不存在' in _t or ('404' in _t and '不存在' in _t):
-                        self._log('  第 %d 页返回「%s」，本帖没有这一页，停止站内翻页'
-                                  % (n, (_t or '').strip()[:20]))
+                    if looks_not_found(_t, sub_html, sub_page):
+                        self._log('  第 %d 页返回「%s」→ 本帖到头，停止帖子翻页'
+                                  % (n, (_t or '页面不存在').strip()[:20]))
                         break
                     sub_imgs = self._extract_images_from_page(sub_page, nxt, sub_html)
                     # ② 相册校验：子页预览图必须属于本相册，否则说明翻到了列表/推荐区
@@ -9322,6 +9888,8 @@ class ScraplingGrabberGUI:
             self._log('  共 %d 个视频流未下载 —— 勾上「下载视频」才会抓' % len(streams))
             return 0
         ok = 0
+        if task_id:
+            self._update_task(task_id, video_progress='0/%d' % len(streams))
         for i, su in enumerate(streams, 1):
             if self.stop_flag.is_set():
                 self._log('已停止')
@@ -9331,6 +9899,10 @@ class ScraplingGrabberGUI:
             name = title if len(streams) == 1 else '%s_%02d' % (title, i)
             if self._download_hls(su, save_dir, name, task_id, referer, timeout):
                 ok += 1
+                if task_id:
+                    self._update_task(task_id, video_progress='%d/%d' % (i, len(streams)))
+        if task_id:
+            self._update_task(task_id, video_progress='%d/%d' % (ok, len(streams)))
         if ok:
             self._log('  视频完成: 成功 %d/%d 个' % (ok, len(streams)))
             if task_id:
@@ -9441,7 +10013,8 @@ class ScraplingGrabberGUI:
                 done[0] += 1
                 n = done[0]
             if task_id and (n % 5 == 0 or n == len(segs)):
-                self._update_task(task_id, progress='视频 %d/%d' % (n, len(segs)))
+                # v4.0.7：分片进度写视频列，别再覆盖图片进度
+                self._update_task(task_id, video_progress='分片 %d/%d' % (n, len(segs)))
 
         try:
             with ThreadPoolExecutor(max_workers=workers) as ex:
@@ -9586,6 +10159,25 @@ class ScraplingGrabberGUI:
         return 'xchina' in h
 
     @classmethod
+    def _post_base_url(cls, u):
+        """把「相册第 N 页」折回相册首页：/photo/<id>/4 → /photo/<id>（v4.0.1）
+
+        实测列表页里混着 「白露lulu《私购流出》（Vol. 0347）- 第 4 页」这种条目：
+        它其实是同一本相册的第 4 页，却被当成一条新帖子又抓了一遍（33 张重复图）。
+        """
+        try:
+            from urllib.parse import urlparse, urlunparse
+            sp = urlparse(u or '')
+        except Exception:
+            return u
+        if not cls._is_xc_host((sp.netloc or '').lower()):
+            return u
+        m = re.match(r'^(/[a-z0-9_-]+/[0-9A-Za-z_-]{5,})/\d{1,4}$', sp.path or '', re.I)
+        if not m:
+            return u
+        return urlunparse((sp.scheme, sp.netloc, m.group(1), '', '', ''))
+
+    @classmethod
     def _is_post_url(cls, u, base_url=''):
         """是不是「一个帖子/相册」的地址（只对 xchina 家族收紧，别的站一律放行）。
 
@@ -9707,6 +10299,10 @@ class ScraplingGrabberGUI:
         from urllib.parse import urlparse
         domain = urlparse(url).netloc.replace('www.', '')
 
+        # v3.1.50：翻列表页这段时间以前任务列表是空的（真实任务要等全部帖子收完才入表），
+        # 用户看到「共0个」以为没启动。先给这一轮一个占位行，翻页过程实时更新。
+        self._tl_task(self._live_task(url, '识别列表'), clear=False)
+
         # ===== v3.1.45：起始网址本身是「相册详情页」时不能当列表页翻 =====
         # 详情页底部有它自己的分页器（相册第 2/3 页），按列表逻辑会把 /2、/3 当成
         # 「下一批帖子」，既重复下载又把同一相册拆成好几个目录。
@@ -9731,26 +10327,21 @@ class ScraplingGrabberGUI:
         current_url = url
         page_num = 1
 
-        # 页码范围（v3.1.14：两个框 = 起始 / 终止 列表页码；终止留空 = 不限）
+        # ===== v4.0.0：网页翻页（列表页）独立开关 =====
+        # 以前这里偷偷读「最多页」当列表上限，跟帖内翻页共用一个数字，
+        # 于是「页码 1-4 + 最多页 100」到底是哪层生效谁也不知道。
+        # 现在：网页翻页只管 page_range_start/end，帖子翻页只管 post_page_max。
         page_start, page_end = self._page_range_values()
-        # v3.1.44：没填「页码」终止时改由高级选项的「最多页」控制（填 0 = 翻到站尾），
-        # 不再写死 50 —— 之前界面写 100、实际只翻 50，两个口径对不上，用户以为 100 生效了
-        if page_end > 0:
-            max_pages = page_end
+        _web_on = bool(getattr(self, 'web_page_var', None) and self.web_page_var.get())
+        if not _web_on:
+            max_pages = page_start
+            self._log('网页翻页: 未勾选 → 只抓列表第 %d 页，不往后翻' % page_start)
+        elif page_end > 0:
+            max_pages = max(page_end, page_start)
+            self._log('网页翻页: 第 %d-%d 页（区间外的帖子不计入）' % (page_start, max_pages))
         else:
-            try:
-                _ui_cap = int(self.auto_page_max_var.get())
-            except Exception:
-                _ui_cap = 100
-            max_pages = 9999 if _ui_cap <= 0 else max(_ui_cap, 1)
-        if page_start > max_pages:
-            max_pages = page_start   # 起始页比上限还大时，至少得翻到起始页
-        if page_end > 0:
-            self._log('页码: 第%d-%d页（区间外的帖子不计入）' % (page_start, page_end))
-        elif page_start > 1:
-            self._log('页码: 从第%d页开始，翻到底（最多%d页）' % (page_start, max_pages))
-        else:
-            self._log('页码: 不限（自动翻到底，最多%d页）' % max_pages)
+            max_pages = 9999
+            self._log('网页翻页: 从第 %d 页翻到底（站点给不出下一页就停）' % page_start)
 
         # v3.1.44：增量追平判定用的「已完成帖子集合」（与后面增量扫描同一口径，只读一次）
         _inc_on = bool(getattr(self, 'incremental_var', None) and self.incremental_var.get()
@@ -9762,6 +10353,7 @@ class ScraplingGrabberGUI:
         _total_pages = 0     # 站点分页器给出的总页数（0 = 未探到）
         _full_list_switched = False   # v3.1.47：是否已从聚合主页切到全量列表
         _declared = 0                 # 页面自己声明的总数（「共 24 套」），只用于校验与日志
+        _consec_404 = 0               # v4.0.3：连续「页面不存在」的页数（机场节点会随机回假 404）
 
         while current_url and page_num <= max_pages:
             if self.stop_flag.is_set():
@@ -9775,13 +10367,27 @@ class ScraplingGrabberGUI:
 
             _tot = ('/%d' % _total_pages) if _total_pages else ''
             self._log('正在分析第 %d%s 页: %s' % (page_num, _tot, current_url))
+            self._live_status(progress='列表第 %d 页' % page_num,
+                              status='识别列表（已收 %d）' % len(all_post_links))
             html = page = None
             _last_err = None
+            _page_404 = False       # v4.0.0：这一页是「页面不存在」→ 列表到底，直接停
             # v3.1.44：单页失败不再整轮终止 —— 换出口重试 3 次（多数是节点抖动/临时封禁）
             for _attempt in range(1, 4):
                 try:
-                    # 列表页的翻页交给下面的外层循环（它才认「页码」），本层不再重复翻
+                    # 列表页的翻页交给下面的外层循环（它才认「网页翻页」的范围），本层不再重复翻
                     html, page = self._fetch_page(current_url, timeout, page_follow=False)
+                    if page is not None and looks_not_found('', html, page):
+                        # v4.0.3：判 404 前先复核 —— 机场节点会对正常页回 1~2KB 的假
+                        # 「页面不存在」（同 URL 直连 200 / 76KB）。一判就 break 的代价是
+                        # 整批帖子丢失，所以这里宁可多等两轮。
+                        if _attempt < 3:
+                            self._log('  第 %d 页疑似「页面不存在」（%d 字节），复核重抓（%d/3）...'
+                                      % (page_num, len(html or ''), _attempt + 1))
+                            time.sleep(1.5 * _attempt)
+                            _last_err = '疑似假 404'
+                            continue
+                        _page_404 = True
                     break
                 except Exception as e:
                     _last_err = e
@@ -9789,6 +10395,24 @@ class ScraplingGrabberGUI:
                     if _attempt < 3:
                         time.sleep(1.5 * _attempt)
                         self._log('  换出口重试（%d/3）...' % (_attempt + 1))
+            if _page_404:
+                # 站点对超出范围的页码通常回 200 + 「页面不存在」，不判的话会继续按分页规律
+                # 往后猜地址，一页页抓回推荐位广告（而且白挨风控）
+                _consec_404 += 1
+                # v4.0.3：如果分页器已经声明了总页数，而当前页还在总页数之内，这页多半是
+                # 节点假 404 —— 跳过它继续下一页。实测 /model-photos/<id> 声明 96 套 / 5 页，
+                # 第 4 页撞假 404 后直接停，第 4、5 页共 27 套全部丢失（只收到 69 套）。
+                if _total_pages and page_num < _total_pages and _consec_404 < 2:
+                    self._log('第 %d 页返回「页面不存在」，但站点声明共 %d 页 → 判为临时失败，跳过该页继续'
+                              % (page_num, _total_pages))
+                    _guess = self._guess_next_list_url(current_url, page_num)
+                    if _guess:
+                        current_url = _guess
+                        page_num += 1
+                        continue
+                self._log('第 %d 页返回「页面不存在」→ 列表已到底，停止网页翻页' % page_num)
+                break
+            _consec_404 = 0
             if page is None:
                 self._log('第 %d 页连续 3 次抓取失败: %s' % (page_num, str(_last_err)[:90]))
                 _guess = self._guess_next_list_url(current_url, page_num)
@@ -9814,6 +10438,25 @@ class ScraplingGrabberGUI:
 
             post_links = self._extract_post_links(page, current_url, html)
             self._log('第 %d 页识别到 %d 个帖子链接（累计 %d 个）' % (page_num, len(post_links), len(all_post_links) + len(post_links)))
+            self._live_status(progress='列表第 %d 页' % page_num,
+                              status='识别列表（已收 %d）' % (len(all_post_links) + len(post_links)))
+            if len(post_links) == 0:
+                # ===== v4.0.3：先排除「拿到的是空壳页」 =====
+                # 第 1 页识别 0 条时老逻辑直接走「未识别到帖子链接 → 回退为单页抓取」，
+                # 结果是整个模特页被当成 1 本相册（抓到的是封面墙）。实测同一 URL 重抓
+                # 就能识别 23 条，纯粹是那次请求撞上了节点空壳页。
+                if self._html_looks_invalid(html):
+                    self._log('  页面疑似空壳（%d 字节），重抓列表页再识别一次...' % len(html or ''))
+                    try:
+                        _h4, _p4 = self._fetch_page(current_url, timeout, page_follow=False)
+                        if _p4 is not None and not self._html_looks_invalid(_h4):
+                            html, page = _h4, _p4
+                            post_links = self._extract_post_links(page, current_url, html)
+                            self._log('  重抓后识别到 %d 个帖子链接' % len(post_links))
+                        else:
+                            self._log('  重抓仍是空壳页（%d 字节）' % len(_h4 or ''))
+                    except Exception as _e4:
+                        self._log('  重抓列表页失败: %s' % str(_e4)[:90])
             if len(post_links) == 0:
                 # ===== AJAX / JSON 接口探测：列表由 JS 动态加载，HTML 里没有详情页链接 =====
                 try:
@@ -9982,22 +10625,36 @@ class ScraplingGrabberGUI:
                 # 否则会把列表页当帖子再抓一遍封面图（没新内容时的正确行为就是什么都不做）
                 self._log('识别到 %d 个帖子，均已抓过（增量扫描跳过 %d 个）。要重抓请勾选「强制重扫」。'
                           % (len(all_post_links), skipped_count))
+                self._live_status(progress='已收 %d' % len(all_post_links),
+                                  status='已跳过（增量）')
+                return
+            if all_post_links and range_start >= len(all_post_links):
+                # v4.0.8：「范围」起点是列表序号（1-based）。上次只识别到 184 条却填 200 起，
+                # 切片 [199:...] 为空 —— 老代码会误走「未识别到帖子 → 回退单页抓取」，
+                # 把列表页当帖子抓一堆 Access denied / 推荐位封面。这里明确拦住。
+                self._log('范围起始第%d个帖子超出本次实际识别到的 %d 条，没有可抓的帖子（未回退单页）。'
+                          '请把起始改小（续扫填 %d 或 1 + 增量扫描）。'
+                          % (range_start + 1, len(all_post_links), len(all_post_links) + 1))
+                self._live_status(progress='0', status='范围越界')
                 return
             if page_start > 1 and not all_post_links:
                 # 页码区间起点超过了列表实际页数：识别/翻页都正常，只是区间内一条帖子都没有，
                 # 这时同样不能回退单页抓取（会把列表页当帖子抓封面图）
                 self._log('页码范围第%d页起没有取到任何帖子（共翻了 %d 页），请确认起始页码是否超出列表实际页数。'
                           % (page_start, page_num))
+                self._live_status(progress='0', status='无帖子（页码越界）')
                 return
             self._log('未识别到帖子链接，回退为单页抓取')
             self._crawl_single_page(url, save_dir, max_threads, timeout, min_size, task_id=None)
             return
 
-        # 添加任务到任务列表
+        # 添加任务到任务列表（先把「识别列表」占位行撤掉，统计才不会多算一个）
+        self._drop_live_task()
         self._log('开始添加任务到任务列表（共 %d 个）...' % len(post_links))
         task_ids = []
         for i, post_url in enumerate(post_links):
-            task_id = self.task_tree.insert('', 'end', values=(i + 1, post_url, '0/0', '0 KB/s', '等待', '', post_url))
+            task_id = self.task_tree.insert('', 'end', values=(i + 1, post_url, '0/0', '0/0',
+                                                               '0 KB/s', '等待', '', post_url))
             task_ids.append(task_id)
         self._log('任务列表添加完成，共 %d 个任务' % len(task_ids))
         # 更新任务统计
@@ -10009,12 +10666,13 @@ class ScraplingGrabberGUI:
 
         success_count = 0
         fail_count = 0
+        skipped_404 = 0            # v4.0.1：页面不存在 / 被 Cloudflare 拦截而跳过的帖子
         failed_items = []          # v3.1.47：失败的帖子 + 原因，收尾统一打印，别让人猜
         count_lock = threading.Lock()
 
         def crawl_single_post(index, post_url, task_id):
             """抓取单个帖子"""
-            nonlocal success_count, fail_count
+            nonlocal success_count, fail_count, skipped_404
             if self.stop_flag.is_set():
                 return
             # 检查暂停标志
@@ -10059,6 +10717,31 @@ class ScraplingGrabberGUI:
                 import re
                 title = re.sub(r'[\\/:*?"<>|]', '_', title)
                 title = title[:80] if title else 'untitled'
+
+                # ===== v4.0.1：整页是「页面不存在 / 404」就跳过这一条 =====
+                # 站点对已删除的相册不返 HTTP 404，而是 200 + 一张「页面不存在」页，
+                # 底部挂着推荐位。老逻辑照常建目录、提取、下载，于是任务列表里出现
+                # 「页面不存在 - 小黄书 xChina 79/81」这种行 —— 79 张全是别人的封面。
+                if looks_not_found(title, post_html, post_page):
+                    self._log('  页面不存在(404)，跳过本条（不建目录、不下载推荐位）: %s' % post_url)
+                    self._update_task(task_id, title='页面不存在(已跳过)', progress='0/0',
+                                      status='跳过(404)')
+                    with count_lock:
+                        skipped_404 += 1
+                    return
+
+                # 同样的问题还有「被 Cloudflare 拦了 / Access denied」这种页：
+                # 标题就是拦截提示，正文却有几十张推荐位缩略图，最后存成
+                # 「Access denied _ xchina.co used Cloudflare...」80/80 这种目录。
+                if looks_blocked(title, post_html, post_page):
+                    self._log('  页面被拦截/Access denied，跳过本条（多半是本机 IP 又进了风控，'
+                              '稍后再试或换出口）: %s' % post_url)
+                    self._update_task(task_id, title='被拦截(已跳过)', progress='0/0',
+                                      status='跳过(拦截)')
+                    with count_lock:
+                        skipped_404 += 1
+                    return
+
                 self._update_task(task_id, title=title)
 
                 # 创建保存目录
@@ -10104,11 +10787,54 @@ class ScraplingGrabberGUI:
                             self._log('  模型未能分析出有效图片规律（可稍后重试）')
                 # ===== 站内分页：同一帖子的后续页也抓全（受「自动翻页抓全部」控制）=====
                 img_urls = self._expand_post_pages(post_url, post_page, post_html, timeout, img_urls)
+                # ===== v4.0.3：一页 0 张图 ≠ 这本相册是空的 =====
+                # 实测「幼幼《浴室》116P+4V」整条提取到 0 张，任务只显示「无图片」就结束，
+                # 目录都没建 —— 原因是那次页面请求撞上机场节点的空壳页（同 URL 直连是
+                # 200 / 正常 116P+4V）。重抓一次基本就回来了，所以 0 张必须先重抓再判。
+                if not img_urls:
+                    for _rt in range(1, 3):
+                        if self.stop_flag.is_set():
+                            break
+                        self._log('  本条提取到 0 张图（疑似空壳页），重抓页面再试（%d/2）...' % _rt)
+                        time.sleep(1.5 * _rt)
+                        try:
+                            _h3, _p3 = self._fetch_page(post_url, timeout)
+                            if _p3 is None:
+                                self._log('  重抓返回空页面')
+                                continue
+                            _u3 = self._extract_images_from_page(_p3, post_url, _h3)
+                            _u3 = self._expand_post_pages(post_url, _p3, _h3, timeout, _u3)
+                            if _u3:
+                                post_html, post_page = _h3, _p3
+                                img_urls = _u3
+                                self._log('  重抓后提取到 %d 张图片' % len(img_urls))
+                                break
+                            self._log('  重抓页面仍是 0 张（页面 %d 字节）' % len(_h3 or ''))
+                        except Exception as _e3:
+                            self._log('  重抓失败: %s' % str(_e3)[:90])
                 self._log('  提取到 %d 张图片' % len(img_urls))
-                self._update_task(task_id, progress='0/%d' % len(img_urls))
+                # v4.0.7：图片 / 视频分别计数。分母取「页面徽标声明数」和「队列里的视频直链数」较大者。
+                try:
+                    _vi = (_site_rules.album_info(post_html or '', post_url) or {}) if _site_rules else {}
+                    _vw = int(_vi.get('videos') or 0)
+                except Exception:
+                    _vw = 0
+                _vq = len([u for u in img_urls
+                           if u.lower().split('?')[0].endswith(('.mp4', '.webm', '.mov', '.m4v'))])
+                self._update_task(task_id, progress='0/%d' % len(img_urls),
+                                  video_progress='0/%d' % max(_vw, _vq))
 
                 if img_urls:
                     success, fail, skipped = self._download_image_list(img_urls, post_save_dir, max_threads, min_size, task_id, referer=post_url)
+                    # v4.0.5：视频补齐 —— 排在队列末尾的视频遇到临时 404 会被主队列丢弃，
+                    # 这里按徽标声明数核对本地并直连补抓，避免「图片全在、视频全缺」
+                    try:
+                        _v_added = self._ensure_site_videos(post_html, post_url, post_save_dir, timeout,
+                                                            task_id=task_id)
+                        if _v_added:
+                            success += _v_added
+                    except Exception as _ve:
+                        self._log('  视频补齐未执行: %s' % str(_ve)[:80])
                     with count_lock:
                         success_count += success
                         fail_count += fail
@@ -10131,7 +10857,16 @@ class ScraplingGrabberGUI:
                     if success > 0 and not _bad_walk:
                         self._mark_post_completed(save_dir, post_url, completed_urls)
                 else:
-                    self._update_task(task_id, status='无图片')
+                    # v4.0.3：0 张图不能再「静默无图片」——用户看到的就是帖子凭空消失。
+                    # 重抓两轮仍是 0，就记为失败，收尾日志里能看到是哪一条。
+                    self._update_task(task_id, status='无图片(需复查)')
+                    self._log('  本条 0 张图，记为失败待复查: %s' % post_url)
+                    with count_lock:
+                        fail_count += 1
+                    try:
+                        failed_items.append((post_url, '提取到 0 张图（疑似空壳页/被拦截）'))
+                    except Exception:
+                        pass
 
                 # ===== HLS 视频：m3u8 走流式下载 + 解密 + 合并（受「下载视频」开关控制）=====
                 hls_urls = list(dict.fromkeys(self._page_stream_urls))
@@ -10167,7 +10902,9 @@ class ScraplingGrabberGUI:
                 except Exception as e:
                     self._log('任务异常: %s' % e)
 
-        self._log('全站抓取完成: 成功 %d, 失败 %d' % (success_count, fail_count))
+        self._log('全站抓取完成: 成功 %d, 失败 %d%s'
+                  % (success_count, fail_count,
+                     ('，跳过 %d（页面不存在/被拦截）' % skipped_404) if skipped_404 else ''))
         if failed_items:
             self._log('失败清单（共 %d 个，可直接点「重试失败」）：' % len(failed_items))
             for _fu, _fr in failed_items[:20]:
@@ -10506,12 +11243,56 @@ class ScraplingGrabberGUI:
             except Exception:
                 pass
 
+        # ===== v4.0.1：相册内嵌视频（3V）单独补一遍 =====
+        # 实测 Vol.10416 是「72P + 3V」，视频直链在
+        #   https://img.xchina01.com/photos2/<相册ID>/0001.mp4 .. 0003.mp4
+        # 编号从 1 独立起算、位宽跟图一样（4 位）。以前这段逻辑在「站点规则补全」里，
+        # 而浏览器模式在下面 `if direct:` 就直接 return 了 —— 于是 CDP 模式永远补不到视频，
+        # 一本 3V 的相册只落 1 个（还是某张 .jpg 实际返回 mp4 才被认出来的）。
+        def _add_site_videos():
+            if _site_rules is None or not html:
+                return 0
+            try:
+                if not _site_rules.site_of(url):
+                    return 0
+                info = _site_rules.album_info(html, url)
+                vids = _site_rules.inline_videos(html)
+                if not vids and info.get('videos'):
+                    _alb = info.get('album') or ''
+                    if _alb:
+                        _dir = info.get('dir') or 'photos2'
+                        _w = max(1, int(info.get('width') or 4))
+                        vids = ['https://img.xchina01.com/%s/%s/%0*d.mp4' % (_dir, _alb, _w, j)
+                                for j in range(1, min(int(info['videos']),
+                                                      getattr(_site_rules, 'MAX_VIDEOS', 20)) + 1)]
+                if not vids:
+                    return 0
+                _want_v = False
+                try:
+                    _want_v = bool(self.download_video_var.get())
+                except Exception:
+                    _want_v = False
+                if not _want_v:
+                    self._log('相册视频: 本条有 %d 个视频（%s…），但「下载视频」未勾选 → 只抓图'
+                              % (len(vids), vids[0][-40:]))
+                    return 0
+                _before = len(img_urls)
+                for v in vids:
+                    try_add(v)
+                self._log('相册视频: 检测到 %d 个，加入下载队列（新增 %d）'
+                          % (len(vids), len(img_urls) - _before))
+                return len(vids)
+            except Exception as _ve:
+                self._log('相册视频补全失败（忽略）: %s' % str(_ve)[:90])
+                return 0
+
         # ===== CDP直读原图优先：浏览器模式下已从渲染页面拿到原图列表（srcset最大+去缩略图后缀）=====
         direct = getattr(self, '_cdp_direct_urls', None)
         if direct:
             for u in direct:
                 try_add(u)
             self._cdp_direct_urls = []  # 用完即清，避免污染后续页
+            _add_site_videos()          # v4.0.1：CDP 模式同样要补视频，不能在这里就把视频落下
             self._log('图片提取: 使用CDP直读原图，共 %d 张（渲染页面直读，非HTML猜解）' % len(img_urls))
             return list(img_urls)
 
@@ -10596,11 +11377,124 @@ class ScraplingGrabberGUI:
             except Exception as _sre:
                 self._log('站点规则补全失败（忽略，按页面结果继续）: %s' % str(_sre)[:100])
 
+        # ===== v3.1.52：缩略图地址统一折算成原图直链，并去重 =====
+        # 页面里同一张图常有两种地址（0020_600x0.webp 和 0020.jpg），不归一化就会把
+        # 同一张图下两遍（日志里 66P 的相册出现 97 个待下地址就是这个原因）；
+        # 推不出原图的缩略图（upload.xchina*/media/*）直接丢弃 —— 用户不要小图。
+        try:
+            _want_orig_n = True
+            try:
+                _want_orig_n = bool(self.orig_img_var.get())
+            except Exception:
+                pass
+            _norm, _seen_n, _prev_drop = [], set(), 0
+            for _u in img_urls:
+                _v = _u
+                if _want_orig_n and is_preview_url(_u):
+                    _c = orig_only_candidates(_u)
+                    if not _c:
+                        _prev_drop += 1
+                        continue
+                    _v = _c[0]
+                if _v in _seen_n:
+                    continue
+                _seen_n.add(_v)
+                _norm.append(_v)
+            _folded = len(img_urls) - len(_norm) - _prev_drop
+            if _folded > 0 or _prev_drop > 0:
+                self._log('原图归一: %d → %d 张（缩略图折算后重复 %d，推不出原图丢弃 %d）'
+                          % (len(img_urls), len(_norm), max(0, _folded), _prev_drop))
+            img_urls = _norm
+        except Exception as _ne:
+            self._log('原图归一出错（忽略，按原列表继续）: %s' % str(_ne)[:80])
+
         # 调试日志：输出提取到的图片数量
         self._log('图片提取: 共提取到 %d 张图片' % len(img_urls))
         if smart_filter:
             self._log('智能过滤: 已开启，过滤目录: %s' % ', '.join(SKIP_DIRS[:5]))
         return list(img_urls)
+
+    def _ensure_site_videos(self, page_html, post_url, save_dir, timeout=15, task_id=None):
+        """v4.0.5 视频补齐：视频混在图片队列末尾，一旦前几十张图把 CDN/IP 打到
+        临时 404/421，排在最后的视频就拿到「确定性失败」被直接丢弃（实测日志
+        [14:27:27] 下载失败[HTTP 404][57/57]: .../00001.mp4）。直连实测该地址
+        200/206 video/mp4，所以图片下载完后单独用直连补一次，404 也重试。
+
+        返回补齐的视频个数。已有视频（含被 ftyp 嗅探改名成 img_NNN.mp4 的）会算进去。
+        v4.0.7：同步刷新任务列表的「视频进度」列（徽标声明数为分母）。
+        """
+        try:
+            info = _site_rules.album_info(page_html or '', post_url)
+        except Exception:
+            return 0
+        want = int(info.get('videos') or 0)
+        if want <= 0:
+            if task_id:
+                self._update_task(task_id, video_progress='0/0')
+            return 0
+        if task_id:
+            self._update_task(task_id, video_progress='0/%d' % want)
+        album = info.get('album') or ''
+        if not album:
+            return 0
+        w = max(1, int(info.get('width') or 5))
+        d = info.get('dir') or 'photos'
+
+        # 本地已有视频数：任何 .mp4 都算（含被重命名成 img_NNN.mp4 的伪装视频）
+        try:
+            have = len([f for f in os.listdir(save_dir) if f.lower().endswith('.mp4')])
+        except Exception:
+            have = 0
+        if have >= want:
+            if task_id:
+                self._update_task(task_id, video_progress='%d/%d' % (min(have, want), want))
+            return 0
+
+        # 候选：页面内嵌直链优先，缺的按命名规律补到 want 个
+        cands = []
+        try:
+            for v in _site_rules.inline_videos(page_html or ''):
+                if v not in cands:
+                    cands.append(v)
+        except Exception:
+            pass
+        for j in range(1, want + 1):
+            u = 'https://img.xchina01.com/%s/%s/%0*d.mp4' % (d, album, w, j)
+            if u not in cands:
+                cands.append(u)
+
+        self._log('  视频补齐: 徽标 %dV，本地已有 %d 个，候选 %d 条' % (want, have, len(cands)))
+        added = 0
+        for u in cands:
+            if have + added >= want:
+                break
+            # 直连优先，404/421 也重试（主队列把 404 当确定性失败，这里是补救）
+            for attempt in range(1, 4):
+                try:
+                    resp = http_get(u, headers=IMAGE_HEADERS, timeout=timeout,
+                                    referer=post_url, prefer='direct')
+                    content = resp.content
+                    if resp.status_code in (200, 206) and len(content) >= 12 and content[4:8] == b'ftyp':
+                        idx = have + added + 1
+                        fp = os.path.join(save_dir, 'video_%02d.mp4' % idx)
+                        with open(fp, 'wb') as f:
+                            f.write(content)
+                        added += 1
+                        self._log('  视频补齐成功: %s (%.1f MB)'
+                                  % (os.path.basename(fp), len(content)/1048576.0))
+                        if task_id:
+                            self._update_task(task_id, video_progress='%d/%d'
+                                              % (min(have + added, want), want))
+                        break
+                    self._log('  视频补齐第%d次 %s -> HTTP %s/%d字节'
+                              % (attempt, u.split('/')[-1], resp.status_code, len(content)))
+                except Exception as e:
+                    self._log('  视频补齐第%d次异常: %s' % (attempt, str(e)[:70]))
+                if attempt < 3:
+                    time.sleep(1.2 * attempt)
+        if added:
+            self._log('  视频补齐完成: 新增 %d 个视频' % added)
+        return added
 
     def _download_image_list(self, img_urls, save_dir, max_threads, min_size, task_id=None, referer=None):
         """下载图片列表，返回 (成功数, 失败数, 跳过数)；referer 用作防盗链来源页"""
@@ -10660,7 +11554,8 @@ class ScraplingGrabberGUI:
         skipped = 0
         total_bytes = 0
         orig_ok = 0          # 换成原图的张数
-        orig_fallback = 0    # 原图不可用、回退预览图的张数
+        orig_skip = 0        # 原图推不出/拿不到 → 直接放弃的缩略图张数（v3.1.52）
+        _prev_samples = []   # 跳过缩略图的样例地址（只打前几条，避免刷屏）
         start_time = time.time()
 
         def _cdp_fallback(url, idx):
@@ -10695,13 +11590,14 @@ class ScraplingGrabberGUI:
                     self._log('跳过[浏览器通道 空文件 %dB][%d/%d]: %s'
                               % (n, success + fail + skipped + 1, len(img_urls), url[:80]))
                     return ''
-                if min_size > 0 and n < min_size * 1024:
+                _fb_min = min_size
+                if _fb_min > 0 and n < _fb_min * 1024:
                     try:
                         os.remove(fp)
                     except Exception:
                         pass
                     self._log('跳过[浏览器通道 过小 %.1fKB < %dKB][%d/%d]: %s'
-                              % (n / 1024.0, min_size, success + fail + skipped + 1,
+                              % (n / 1024.0, _fb_min, success + fail + skipped + 1,
                                  len(img_urls), url[:80]))
                     return ''
                 with open(fp, 'rb') as f:
@@ -10760,7 +11656,7 @@ class ScraplingGrabberGUI:
                 return None
 
         def download_one(idx, img_url):
-            nonlocal success, fail, skipped, total_bytes, orig_ok, orig_fallback
+            nonlocal success, fail, skipped, total_bytes, orig_ok, orig_skip
             if self.stop_flag.is_set():
                 return
             # 保存原始URL
@@ -10793,36 +11689,59 @@ class ScraplingGrabberGUI:
                     img_url = _site_rules.normalize_asset(img_url)
                 except Exception:
                     pass
-            # ===== v3.1.11：预览图地址 → 先试同目录原图（0001_600x0.webp → 0001.jpg），失败自动回退预览 =====
+            # ===== v3.1.52：只存原图，预览/缩略图一律不下 =====
+            # 之前（v3.1.51）原图拿不到时会「回退预览图」，结果一帖 90 张里有 50 多张
+            # 是 20~40KB 的 _600x0.webp / upload/media 缩略图 —— 用户口径是「那么小留着干嘛」。
+            # 现在：预览地址只当线索，用它推原图；推不出原图或原图取不到 → 直接跳过这张。
             try:
                 want_orig = bool(self.orig_img_var.get())
             except Exception:
                 want_orig = True
             preview_url = img_url
-            candidates = orig_url_candidates(img_url) if want_orig else [img_url]
-            had_origs = len(candidates) > 1
+            _was_preview = is_preview_url(img_url)
+            if _was_preview and want_orig:
+                candidates = orig_only_candidates(img_url)   # 只有原图，没有预览兜底
+            elif want_orig:
+                candidates = orig_url_candidates(img_url)
+            else:
+                candidates = [img_url]
+            if not candidates:
+                skipped += 1
+                orig_skip += 1
+                if len(_prev_samples) < 3:
+                    _prev_samples.append(img_url[:90])
+                if task_id:
+                    self._update_task(task_id, progress='%d/%d'
+                                      % (success + fail + skipped, len(img_urls)))
+                return
+            had_origs = len(candidates) > 1 or (_was_preview and candidates[0] != preview_url)
             cand_idx = 0
             img_url = candidates[0]        # 从原图候选开始试
-            # 重试机制：每个候选最多重试3次；候选（原图 → 预览）逐个试，全试完才判这张图失败
+            # 重试机制：每个候选最多重试3次；候选用完就跳过这张（不再回退预览）
             max_retries = 3
             retry = 0
             while retry < max_retries:
                 try:
                     # 去掉stream=True，直接用resp.content
                     # 走统一通道：直连优先（忽略注册表里的失效代理）+ 图片专用请求头
-                    resp = http_get(img_url, headers=IMAGE_HEADERS, timeout=30, referer=referer)
+                    resp = http_get(img_url, headers=IMAGE_HEADERS, timeout=30, referer=referer,
+                                    pool_first=False)   # v3.1.51：图片 CDN 直连优先（走机场出口会 421）
                     content = resp.content
                     # 状态码 / 文件头 / 尺寸 三道检查
                     # ⚠ 猜错原图地址时 CDN 会回 200 + 一段 HTML（实测 xchina 就是这样），只看状态码会把网页存成图片
+                    _cur_min = min_size
                     if resp.status_code != 200:
                         code = resp.status_code
                         reason = 'HTTP %d' % code
-                        # 404/403 这种"明确的否定"直接换候选；5xx/429 才值得重试
+                        # 404/403 这种"明确的否定"直接换候选；5xx/429/421 才值得重试
+                        # 421 = Misdirected Request：CDN 拒这条出口（实测机场节点必 421、直连 200）。
+                        # v3.1.53：421/403 归为「确定性拒绝」，重试同一条出口毫无意义，
+                        # 只会让服务端把 IP 记更死 —— 直接换候选/放弃。
                         transient = (code >= 500 or code in (408, 425, 429))
                     elif not looks_like_media(content):
                         reason = '非图片内容(可能是HTML)'
                         transient = False
-                    elif min_size > 0 and len(content) < min_size * 1024:
+                    elif _cur_min > 0 and len(content) < _cur_min * 1024:
                         reason = '过小 %.1fKB' % (len(content) / 1024)
                         transient = True   # 可能只是没下完，值得重试
                     else:
@@ -10832,20 +11751,22 @@ class ScraplingGrabberGUI:
                         # 同一个候选先重试（可能是下载不完整/服务端抖动）
                         if transient and retry < max_retries - 1:
                             retry += 1
-                            time.sleep(1)
+                            # v3.1.53：指数退避（1.2s → 2.4s），别用固定 1 秒猛砸
+                            time.sleep(min(1.2 * (2 ** (retry - 1)), 6.0))
                             continue
                         # 原图都小于下限 → 换成更小的预览图没有意义，直接跳过这张
                         if reason.startswith('过小'):
                             skipped += 1
-                            self._log('跳过[过小 %.1fKB < %dKB][%d/%d]: %s' % (len(content)/1024, min_size, success + fail + skipped, len(img_urls), img_url[:80]))
+                            self._log('跳过[过小 %.1fKB < %dKB][%d/%d]: %s' % (len(content)/1024, _cur_min, success + fail + skipped, len(img_urls), img_url[:80]))
                             # 更新任务进度（跳过的也算处理过）
                             if task_id:
                                 self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
                             return
-                        # 还有候选 → 换下一个（原图取不到就回退预览图）
+                        # 还有原图候选 → 换下一个（**不再回退预览图**，v3.1.52）
                         nxt = cand_idx + 1
                         if nxt < len(candidates):
-                            self._log('原图不可用(%s)，回退预览图: %s' % (reason, img_url[:90]))
+                            self._log('原图候选不可用(%s)，换下一个原图地址: %s'
+                                      % (reason, candidates[nxt][:90]))
                             cand_idx = nxt
                             img_url = candidates[nxt]
                             retry = 0
@@ -10866,16 +11787,22 @@ class ScraplingGrabberGUI:
                                 self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
                             return
                         fail += 1
-                        self._log('下载失败[%s][%d/%d]: %s' % (reason, success + fail + skipped, len(img_urls), img_url[:80]))
+                        if _was_preview:
+                            # 本来就是页面给的缩略图、原图又拿不到 → 不拿小图凑数（v3.1.52）
+                            orig_skip += 1
+                            if len(_prev_samples) < 3:
+                                _prev_samples.append(preview_url[:90])
+                            self._log('跳过[原图取不到 %s，不存缩略图][%d/%d]: %s'
+                                      % (reason, success + fail + skipped,
+                                         len(img_urls), preview_url[:80]))
+                        else:
+                            self._log('下载失败[%s][%d/%d]: %s' % (reason, success + fail + skipped, len(img_urls), img_url[:80]))
                         if task_id:
                             self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
                         return
-                    # 取到可用内容：统计原图替换情况（换到原图的张数 / 回退预览的张数）
-                    if had_origs:
-                        if img_url != preview_url:
-                            orig_ok += 1
-                        else:
-                            orig_fallback += 1
+                    # 取到可用内容：统计原图替换情况（预测的缩略图 → 实下的原图）
+                    if had_origs and img_url != preview_url:
+                        orig_ok += 1
                     # 确定扩展名
                     ext = '.jpg'
                     url_lower = img_url.lower()
@@ -10904,7 +11831,7 @@ class ScraplingGrabberGUI:
                             skipped += 1
                             self._log('跳过[重复内容 %s][%d/%d]: %s ← 已存在于 %s'
                                       % (digest[:8], success + fail + skipped, len(img_urls),
-                                         os.path.basename(filepath), old))
+                                         os.path.basename(img_url), old))
                             if task_id:
                                 self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
                             return
@@ -10969,14 +11896,15 @@ class ScraplingGrabberGUI:
                     return  # 下载成功，退出重试循环
                 except Exception as e:
                     if retry < max_retries - 1:
-                        # 重试前等待1秒
+                        # 重试前退避（v3.1.53：1.2s → 2.4s，不再固定 1 秒猛砸）
                         retry += 1
-                        time.sleep(1)
+                        time.sleep(min(1.2 * (2 ** (retry - 1)), 6.0))
                         continue
-                    # 网络层异常：先换下一个候选（原图 → 预览图），候选试完再走浏览器通道
+                    # 网络层异常：先换下一个原图候选，候选试完再走浏览器通道
                     nxt = cand_idx + 1
                     if nxt < len(candidates):
-                        self._log('原图请求异常(%s)，回退预览图: %s' % (str(e)[:60], img_url[:90]))
+                        self._log('原图请求异常(%s)，换下一个原图地址: %s'
+                                  % (str(e)[:60], candidates[nxt][:90]))
                         cand_idx = nxt
                         img_url = candidates[nxt]
                         retry = 0
@@ -11013,10 +11941,19 @@ class ScraplingGrabberGUI:
                     fail += 1
                     self._log('任务异常: %s' % str(e)[:100])
 
-        if orig_ok or orig_fallback:
-            self._log('原图替换: %d 张取到原图%s' % (
+        # v3.1.52：只存原图，缩略图一律不留 —— 把「因原图取不到而放弃的缩略图」讲清楚
+        if orig_ok or orig_skip:
+            self._log('原图替换: %d 张已将页面缩略图换成原图%s' % (
                 orig_ok,
-                ('，%d 张原图地址不可用已回退预览图' % orig_fallback) if orig_fallback else ''))
+                ('；%d 张原图推不出/取不到，已跳过（不存缩略图）' % orig_skip) if orig_skip else ''))
+            for _s in _prev_samples:
+                self._log('  跳过样例: %s' % _s)
+        # v3.1.51：把出口池的熔断说明补进日志（_pool_get 里拿不到 self）
+        try:
+            for _note in _drain_pool_notes():
+                self._log('出口池: %s' % _note)
+        except Exception:
+            pass
         self._log('下载完成: 成功 %d, 失败 %d, 跳过 %d（其中黑名单地址预跳过 %d）, 总计 %d'
                   % (success, fail, skipped + pre_skipped, pre_skipped,
                      len(img_urls) + pre_skipped))
@@ -11129,6 +12066,12 @@ class ScraplingGrabberGUI:
         from urllib.parse import urlparse
         domain = urlparse(url).netloc.replace('www.', '')
 
+        # v3.1.50：没有外部任务行时（单帖模式 / 列表识别失败回退 / 详情页转单帖），
+        # 自己占一行，否则整个抓取过程任务列表都是空的。
+        if task_id is None:
+            task_id = self._live_task(url, '抓取中')
+        self._tl_task(task_id)
+
         self.stat_var.set('正在抓取网页...')
         self._log('[1/3] 正在请求网页 (超时%d秒)...' % timeout)
         start_time = time.time()
@@ -11139,6 +12082,7 @@ class ScraplingGrabberGUI:
             self._log('抓取失败: %s' % e)
             import traceback
             self._log('详细错误: %s' % traceback.format_exc())
+            self._live_status(status='失败')
             return
 
         crawl_time = time.time() - start_time
@@ -11157,12 +12101,29 @@ class ScraplingGrabberGUI:
         # 去掉 " - 第 N 页" 后缀，避免多页抓取建不同文件夹
         title = re.sub(r'\s*[-_—]\s*第\s*\d+\s*页\s*$', '', title)
         title = title[:80] if title else 'untitled'
+
+        # v4.0.1：单帖 / 详情页转单帖 / 列表识别失败回退 都会走到这里。
+        # 「页面不存在」和「Access denied」这两类页都是 200 + 一堆推荐位缩略图，
+        # 照常抓就会建出「页面不存在 - 小黄书 xChina」这种目录并下满 80 张别人的封面。
+        if looks_not_found(title, html, page):
+            self._log('页面不存在(404)，跳过本条（不建目录、不下载推荐位）: %s' % url)
+            if task_id:
+                self._update_task(task_id, title='页面不存在(已跳过)', status='跳过(404)')
+            self._live_status(status='跳过(404)')
+            return
+        if looks_blocked(title, html, page):
+            self._log('页面被拦截/Access denied，跳过本条（多半是本机 IP 进了风控）: %s' % url)
+            if task_id:
+                self._update_task(task_id, title='被拦截(已跳过)', status='跳过(拦截)')
+            self._live_status(status='跳过(拦截)')
+            return
+
         save_dir = os.path.join(save_dir, domain, title)
         os.makedirs(save_dir, exist_ok=True)
         self._log('保存到: %s' % save_dir)
-        # 更新任务的保存目录
+        # 更新任务的保存目录（顺便把标题显示成人能看懂的名字，而不是一串 URL）
         if task_id:
-            self._update_task(task_id, save_dir=save_dir)
+            self._update_task(task_id, save_dir=save_dir, title=title)
 
         if self.stop_flag.is_set():
             self._log('已停止')
@@ -11173,13 +12134,18 @@ class ScraplingGrabberGUI:
         self._log('[2/3] 正在提取图片链接...')
         img_urls = self._extract_images_from_page(page, url, html)
         self._log('提取到 %d 张图片' % len(img_urls))
+        # v4.0.7：视频进度与图片进度分开显示，分母取徽标声明数和队列视频数较大者
+        _vids0 = [u for u in img_urls
+                  if u.lower().split('?')[0].endswith(('.mp4', '.webm', '.mov', '.m4v'))]
+        if _vids0:
+            self._log('本条含视频 %d 个（已在下载队列里，命名 img_*.mp4）' % len(_vids0))
         try:
-            _vids0 = [u for u in img_urls
-                      if u.lower().split('?')[0].endswith(('.mp4', '.webm', '.mov', '.m4v'))]
-            if _vids0:
-                self._log('本条含视频 %d 个（已在下载队列里，命名 img_*.mp4）' % len(_vids0))
+            _vi = (_site_rules.album_info(html or '', url) or {}) if _site_rules else {}
+            _vw = int(_vi.get('videos') or 0)
         except Exception:
-            pass
+            _vw = 0
+        if task_id:
+            self._update_task(task_id, video_progress='0/%d' % max(_vw, len(_vids0)))
 
         # AI 看图调整策略：提取过少且AI可用时，让AI看页面判断加载方式并重新提取
         if len(img_urls) < 3 and (self.ai_ok or (self.ai_proc and self.ai_proc.poll() is None)) \
@@ -11204,6 +12170,12 @@ class ScraplingGrabberGUI:
             self._update_task(task_id, status='下载中')
 
         success, fail, skipped = self._download_image_list(img_urls, save_dir, max_threads, min_size, task_id, referer=url)
+
+        # v4.0.7：单帖路径同样按徽标补齐视频，并把「视频进度」刷到任务列表
+        try:
+            self._ensure_site_videos(html, url, save_dir, timeout, task_id=task_id)
+        except Exception as _ve:
+            self._log('  视频补齐未执行: %s' % str(_ve)[:80])
 
         # AI 智能过滤（可选，未启用或服务未启动则自动跳过）
         if self.ai_filter_var.get():
