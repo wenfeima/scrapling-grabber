@@ -76,6 +76,99 @@ _RE_TAG_STRIP = re.compile(r'<[^>]+>')
 MAX_PHOTOS = 2000      # 单个相册最多推导张数（防脏数据炸内存）
 MAX_VIDEOS = 200
 
+# ===== lovecutes（爱妹子，www.lovecutes.com）=====
+# 结构（2026-12 实测）：
+#   列表页  /type/9/            → 每页 16 张卡片（article[data-track-content-id]）
+#          翻页 /type/9/page/2/  ← ?page=2 会被忽略，必须路径式；首页无页码
+#   详情页  /article/<id>/       → 每页 10 张原图，共 N 页（页面内 JSON pagination.total_pages）
+#          翻页 /article/<id>/page/2/
+#   图片    src/data-src 指向 /static/images/<年>/<月>/<日>/<slug>/xxx-001.jpg
+#           每张图在 HTML 里出现两次（size-medium 缩略 + 原图），另有 /static/zde/timg.gif 占位
+#   干扰    页脚推荐位有 20+ 张别人的 __cover.jpg，必须只取 article#image-gallery 内的图
+LC_SITE_HOSTS = ('lovecutes.com', 'www.lovecutes.com')
+_RE_LC_PAGER = re.compile(
+    r'^(?P<base>/[A-Za-z0-9_-]+/[^/]+?)/page/(?P<n>\d+)/?$')
+_RE_LC_TOTAL = re.compile(
+    r'"pagination"\s*:\s*\{[^{}]*?"total_pages"\s*:\s*(\d+)', re.S)
+_RE_LC_DATA_PAGE = re.compile(r'data-page="(\d+)"')
+_RE_LC_GALLERY = re.compile(
+    r'<article[^>]*\bid="image-gallery"[^>]*>(.*?)</article\s*>', re.S | re.I)
+_RE_LC_IMG = re.compile(
+    r'(?:data-src|data-original-src|src)="([^"]+?\.(?:jpe?g|png|webp|gif))(?:[?#][^"]*)?"',
+    re.I)
+_RE_LC_IMG_JUNK = re.compile(r'/static/zde/|timg\.gif|/favicon\.|/static/img/', re.I)
+_RE_LC_BADGE = re.compile(r'(\d{1,4})\s*P(?:\s*\+?\s*(\d{1,4})\s*V)?')
+
+
+def _is_lc_host(host):
+    h = (host or '').lower()
+    return h in LC_SITE_HOSTS or h.endswith('.lovecutes.com')
+
+
+# ===== mfsft（免费私房图，www.mfsft.com）=====
+# 结构（2026-12 实测）：
+#   首页/图墙  /                        → 100 张卡片（a 用单引号，title 有时被站点写坏成 UTF-8 替换符）
+#   列表页     /gaoqing/tulie/<cat>_1.html → 每页 20 条，翻页 <cat>_2.html
+#   详情页     /gaoqing/photo/<日期>/<id>.html → 每页只渲染 5 张，翻页 <id>_2.html
+#   图片       http://pic.mfsft.com/photo/zwebp/<号>/<hash>.jpg
+#              ⚠️ **必须带 Referer**：不带时要么 404，要么回 9KB 占位图（看着像抓到了，其实是废图）
+#   编码       GBK（meta 声明 gb2312）
+#   坑         详情页底部有 <link rel='prefetch'> 指向「下一页的图」，
+#              通用提取会把它们当本页图收进来（第 1 页 5 张变 10 张），所以正文必须按 #picg 圈定
+MFSFT_SITE_HOSTS = ('mfsft.com', 'www.mfsft.com')
+_RE_MFSFT_PAGER = re.compile(
+    r'^(?P<base>/gaoqing/(?:tulie/\d+|photo/\d+/\d+))(?:_(?P<n>\d{1,3}))?\.html$')
+_RE_MFSFT_PICG = re.compile(r"<div[^>]*\bid\s*=\s*['\"]picg['\"][^>]*>", re.I)
+_RE_MFSFT_IMG = re.compile(
+    r"""src\s*=\s*['"]([^'"]+?\.(?:jpe?g|png|webp|gif))(?:[?#][^'"]*)?['"]""", re.I)
+
+# ===== xiaojiejie.me（小姐姐么，WordPress）=====
+# 结构（2026-12 实测）：
+#   列表页  /  与 /page/N/            → 每页 14 条，标准 WP 分页
+#   详情页  /<post_id>/<中文slug>/     → 45P 之类全写在正文里
+#   图片    https://xiaojiejie.me/wp-content/uploads/YYYY/MM/xxx.webp（原图，不需要 Referer）
+#   ⚠️ 致命坑：中文 slug 的 permalink 让 WP 的 redirect_canonical 自己 301 到自己，
+#      任何客户端（含浏览器）都是「301 死循环」——详情页 HTML 根本拿不到。
+#      唯一出口是 REST API：/wp-json/wp/v2/posts/<id>（返回 content.rendered，图全是原图）
+XJJ_SITE_HOSTS = ('xiaojiejie.me', 'www.xiaojiejie.me')
+_RE_XJJ_POST = re.compile(r'^/(\d{3,})/')
+_RE_XJJ_PLIST = re.compile(r'^/page/(\d+)/?$')
+
+# ===== wnacg（紳士漫畫，www.wnacg.com）=====
+# 结构（2026-12 实测）：
+#   列表页  /albums-index-cate-3.html        → 每页 20 本，翻页 /albums-index-page-2-cate-3.html
+#   相册页  /photos-index-aid-<aid>.html      → 每页 10 张**缩略图**（//t4.qy0.ru/data/t/...，约 9KB）
+#          翻页 /photos-index-page-<n>-aid-<aid>.html（第 1 页没有 -page-1）
+#   看图页  /photos-view-id-<vid>.html        → <img id="picarea" src="//img5.qy0.ru/data/<a>/<b>/0001.webp?verify=...">
+#   ⚠️ 两个致命点：
+#      ① 相册页只有缩略图，9KB 对原图 200~300KB；
+#      ② 原图直链带**按文件签名的 verify 令牌**，不能复用（同一相册的第 2 张换 0001 的令牌 → 403），
+#         所以「抓全」只能：相册页收集看图页链接 → 逐张打开看图页 → 取 #picarea 的 src。
+WN_SITE_HOSTS = ('wnacg.com', 'www.wnacg.com')
+_RE_WN_PAGER = re.compile(r'^/photos-index(?:-page-(?P<n>\d+))?-aid-(?P<aid>\d+)\.html$')
+_RE_WN_LIST_PAGER = re.compile(
+    r'^/albums-index(?:-page-(?P<n>\d+))?-cate-(?P<cid>\d+)\.html$')
+_RE_WN_VIEW = re.compile(r'href=["\'](/photos-view-id-\d+\.html)["\']')
+_RE_WN_PICAREA = re.compile(
+    r"""<img[^>]*\bid\s*=\s*["']picarea["'][^>]*?\bsrc\s*=\s*["']([^"']+)["']""", re.I)
+_RE_WN_PICAREA_ALT = re.compile(
+    r"""<img[^>]*?\bsrc\s*=\s*["']([^"']+?)["'][^>]*?\bid\s*=\s*["']picarea["']""", re.I)
+
+
+def _is_xjj_host(host):
+    h = (host or '').lower()
+    return h in XJJ_SITE_HOSTS or h.endswith('.xiaojiejie.me')
+
+
+def _is_mfsft_host(host):
+    h = (host or '').lower()
+    return h in MFSFT_SITE_HOSTS or h.endswith('.mfsft.com')
+
+
+def _is_wn_host(host):
+    h = (host or '').lower()
+    return h in WN_SITE_HOSTS or h.endswith('.wnacg.com')
+
 
 def site_of(url):
     """判定 URL 属于哪个站点规则；不认识返回 None"""
@@ -85,6 +178,14 @@ def site_of(url):
         return None
     if 'xchina01' in host or host in XC_SITE_HOSTS:
         return 'xchina'
+    if _is_lc_host(host):
+        return 'lovecutes'
+    if _is_mfsft_host(host):
+        return 'mfsft'
+    if _is_xjj_host(host):
+        return 'xiaojiejie'
+    if _is_wn_host(host):
+        return 'wnacg'
     return None
 
 
@@ -107,6 +208,14 @@ def album_info(page_html, url=''):
     if not page_html:
         return info
     h = page_html
+    if site_of(url) == 'lovecutes':
+        return _lc_album_info(h, url)
+    if site_of(url) == 'mfsft':
+        return _mfsft_album_info(h, url)
+    if site_of(url) == 'xiaojiejie':
+        return _xjj_album_info(h, url)
+    if site_of(url) == 'wnacg':
+        return _wn_album_info(h, url)
 
     m = _RE_ALBUM_ID.search(url or '')
     if m:
@@ -176,12 +285,249 @@ def inline_videos(page_html):
     return out
 
 
+def _lc_album_info(page_html, url=''):
+    """lovecutes 详情页信息：标题 / 声明张数 / 声明视频数（只做展示，不参与拼地址）"""
+    info = {'site': 'lovecutes', 'album': '', 'photos': 0, 'videos': 0, 'width': 0,
+            'dir': '', 'title': '', 'tags': [], 'kind': 'album', 'evidence': ''}
+    h = page_html or ''
+    mt = re.search(r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+    raw = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', mt.group(1))).strip() if mt else ''
+    title = re.sub(r'\s*[-–|]\s*爱妹子\s*$', '', raw).strip()
+    title = re.sub(r'^第\s*\d+\s*页\s*[-–]\s*', '', title)
+    info['title'] = title[:120]
+    m = _RE_LC_BADGE.search(info['title'])
+    if m:
+        info['photos'] = int(m.group(1))
+        info['videos'] = int(m.group(2) or 0)
+        info['evidence'] = 'title-badge=%sP%s' % (
+            m.group(1), ('+%sV' % m.group(2)) if m.group(2) else '')
+    ma = re.search(r'/article/(\d+)', url or '')
+    if ma:
+        info['album'] = 'article-%s' % ma.group(1)
+    return info
+
+
+def lc_gallery_images(page_html, url=''):
+    """lovecutes 详情页「正文图库」里的原图（只认 article#image-gallery 段）
+
+    详情页页脚有 20 多张推荐位 __cover.jpg，通用提取会把它们一起收进来
+    （实测 192P 的帖子第 1 页只该有 10 张，通用逻辑给了 38 张）。这里按段落圈定。
+    """
+    out = []
+    if not page_html:
+        return out
+    m = _RE_LC_GALLERY.search(page_html)
+    if not m:
+        return out
+    for raw in _RE_LC_IMG.findall(m.group(1)):
+        u = _html.unescape(raw).strip()
+        if not u or _RE_LC_IMG_JUNK.search(u):
+            continue
+        full = urljoin(url or '', u)
+        if full not in out:
+            out.append(full)
+    return out
+
+
+def _mfsft_album_info(page_html, url=''):
+    """mfsft 详情页信息：标题 / 编号（张数不写在页面上，只能靠翻页数出来）"""
+    info = {'site': 'mfsft', 'album': '', 'photos': 0, 'videos': 0, 'width': 0,
+            'dir': '', 'title': '', 'tags': [], 'kind': 'album', 'evidence': ''}
+    h = page_html or ''
+    mt = re.search(r'<h1[^>]*>(.*?)</h1>', h, re.S | re.I)
+    raw = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', mt.group(1))).strip() if mt else ''
+    info['title'] = re.sub(r',?\s*P\.?\s*\d+\s*$', '', raw).strip()[:120]
+    try:
+        path = urlsplit(url or '').path
+    except Exception:
+        path = ''
+    m = _RE_MFSFT_PAGER.match(path)
+    if m:
+        info['album'] = m.group('base').rsplit('/', 1)[-1]
+    return info
+
+
+def mfsft_gallery_images(page_html, url=''):
+    """mfsft 详情页「正文图区」(#picg) 里的 5 张原图
+
+    详情页在 #picg 之后紧跟一批 <link rel='prefetch' href='...jpg'>，那是**下一页**的图；
+    通用提取（img 标签 + 引号内 .jpg 正则）会把它们一起算成本页内容，
+    于是第 1 页变 10 张、第 2 页的图被提前下一遍。这里按段落圈定，只留 #picg 内的 img。
+    """
+    out = []
+    if not page_html:
+        return out
+    m = _RE_MFSFT_PICG.search(page_html)
+    if not m:
+        return out
+    tail = page_html[m.end():]
+    # 图区到下一个 <script> 为止（picg 里只有 slide/a/img，不含 script）
+    cut = tail.lower().find('<script')
+    seg = tail[:cut] if cut > 0 else tail[:8000]
+    for raw in _RE_MFSFT_IMG.findall(seg):
+        u = _html.unescape(raw).strip()
+        if not u or u.startswith('data:'):
+            continue
+        if '/themes/' in u or 'timg.gif' in u.lower():
+            continue
+        full = urljoin(url or '', u)
+        if full not in out:
+            out.append(full)
+    return out
+
+
+def _xjj_album_info(page_html, url=''):
+    """xiaojiejie 详情页信息（页面是 REST API 拼出来的，标题在 h1/title 里）"""
+    info = {'site': 'xiaojiejie', 'album': '', 'photos': 0, 'videos': 0, 'width': 0,
+            'dir': '', 'title': '', 'tags': [], 'kind': 'album', 'evidence': ''}
+    h = page_html or ''
+    mt = re.search(r'<h1[^>]*>(.*?)</h1>', h, re.S | re.I) or re.search(
+        r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+    raw = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', mt.group(1))).strip() if mt else ''
+    info['title'] = _html.unescape(raw)[:120]
+    m = _RE_XJJ_POST.match((urlsplit(url or '').path) if url else '')
+    if m:
+        info['album'] = 'post-%s' % m.group(1)
+    return info
+
+
+def _wn_album_info(page_html, url=''):
+    """wnacg 相册页信息：标题 / aid（张数只能数看图页链接）"""
+    info = {'site': 'wnacg', 'album': '', 'photos': 0, 'videos': 0, 'width': 0,
+            'dir': '', 'title': '', 'tags': [], 'kind': 'album', 'evidence': ''}
+    h = page_html or ''
+    mt = re.search(r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+    raw = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', mt.group(1))).strip() if mt else ''
+    raw = re.sub(r'\s*-\s*紳士漫畫.*$', '', raw).strip()
+    info['title'] = _html.unescape(raw)[:120]
+    m = _RE_WN_PAGER.match(urlsplit(url or '').path)
+    if m:
+        info['album'] = m.group('aid')
+    views = view_pages(h, url)
+    if views:
+        info['photos'] = len(views)
+        info['evidence'] = 'view-links=%d' % len(views)
+    return info
+
+
+def view_pages(page_html, url=''):
+    """wnacg 相册页上的「看图页」链接（每个链接 = 一张原图）
+
+    相册页本身只有 ~9KB 的缩略图，原图必须进看图页取带签名的直链。
+    """
+    out = []
+    if not page_html:
+        return out
+    for href in _RE_WN_VIEW.findall(page_html):
+        full = urljoin(url or '', _html.unescape(href))
+        if full not in out:
+            out.append(full)
+    return out
+
+
+def full_from_view(page_html, url=''):
+    """wnacg 看图页 → 原图直链（#picarea 的 src，可能是 //img5.qy0.ru/... 协议相对）"""
+    if not page_html:
+        return ''
+    m = _RE_WN_PICAREA.search(page_html) or _RE_WN_PICAREA_ALT.search(page_html)
+    if not m:
+        return ''
+    u = _html.unescape(m.group(1)).strip()
+    if not u or u.startswith('data:'):
+        return ''
+    if u.startswith('//'):
+        u = 'https:' + u
+    return urljoin(url or '', u)
+
+
+def wp_post_api(url):
+    """WordPress 详情页 → REST API 地址（xiaojiejie 的详情页会 301 死循环，只能走 API）
+
+    返回 (api_url, post_id)；不是本站/不是详情页返回 (None, '')。
+    """
+    if site_of(url) != 'xiaojiejie':
+        return None, ''
+    try:
+        sp = urlsplit(url)
+    except Exception:
+        return None, ''
+    m = _RE_XJJ_POST.match(sp.path or '')
+    if not m:
+        return None, ''
+    pid = m.group(1)
+    return '%s://%s/wp-json/wp/v2/posts/%s' % (sp.scheme or 'https', sp.netloc, pid), pid
+
+
+def wp_post_html(payload, url=''):
+    """把 REST API 的 post JSON 拼成「抓取器认得的详情页 HTML」
+
+    只需要三件事：<h1> 标题（文件夹命名）、正文 <div id='content'>（图片全在里面）。
+    正文里的 <img src> 已经是 /wp-content/uploads/ 原图，通用提取直接就能吃。
+    """
+    if not isinstance(payload, dict):
+        return ''
+    title = _html.unescape(re.sub(r'<[^>]+>', '',
+                                  (payload.get('title') or {}).get('rendered', '') or '')).strip()
+    body = (payload.get('content') or {}).get('rendered', '') or ''
+    if not body:
+        return ''
+    return ('<html><head><meta charset="utf-8"><title>%s</title></head><body>'
+            '<div class="b"><h1>%s</h1></div><div id="content">%s</div>'
+            '</body></html>' % (_html.escape(title), _html.escape(title), body))
+
+
+def page_url(base, n):
+    """把 pager_state 给的 base 拼成第 n 页的**路径**；不适用返回 None（交回调用方默认规则）
+
+    mfsft 两种分页都是 `<base>_<n>.html`：列表 /gaoqing/tulie/2 → 2_2.html，
+    详情 /gaoqing/photo/<日期>/<id> → <id>_2.html。其它站点一律返回 None。
+    """
+    b = (base or '').rstrip('/')
+    if not b:
+        return None
+    if re.match(r'^/gaoqing/(?:tulie/\d+|photo/\d+/\d+)$', b):
+        return '%s_%d.html' % (b, int(n))
+    m = re.match(r'^/photos-index-aid-(\d+)$', b)
+    if m:
+        return '/photos-index-page-%d-aid-%s.html' % (int(n), m.group(1))
+    m = re.match(r'^/albums-index-cate-(\d+)$', b)
+    if m:
+        return '/albums-index-page-%d-cate-%s.html' % (int(n), m.group(1))
+    return None
+
+
+
+
+
+def strict_images(page_html, url=''):
+    """「只要正文图」的严格提取入口；不适用返回 None（调用方保留通用结果）
+
+    · lovecutes：只取 article#image-gallery 里的 10 张原图（页脚塞满推荐位）
+    · mfsft    ：只取 #picg 里的 5 张（后面紧跟的 prefetch 是下一页的图）
+    """
+    site = site_of(url)
+    if site == 'lovecutes':
+        if '/article/' not in (url or ''):
+            return None
+        return lc_gallery_images(page_html, url) or None
+    if site == 'mfsft':
+        if not _RE_MFSFT_PAGER.match(urlsplit(url or '').path):
+            return None
+        return mfsft_gallery_images(page_html, url) or None
+    return None
+
+
 def expand_images(page_html, url='', want_video=True):
     """按站点命名规律，把「页面只给了一部分」的图补全
 
     只在识别为 xchina 且拿得到相册 ID / 张数时生效；正常站点返回 []。
     返回的是**原图**直链，调用方仍需自行校验文件头（越界编号会回 200 + HTML）。
     """
+    # lovecutes 每页 10 张原图全都写在 HTML 里，不需要按命名推导；
+    # 它的图片走 /static/images/<日期>/<slug>/xxx-001.jpg，套 xchina 的 CDN 规律只会造出假地址
+    # mfsft / xiaojiejie 同理：图片地址毫无规律（hash 文件名），只能逐页翻、逐帖取
+    if site_of(url) in ('lovecutes', 'mfsft', 'xiaojiejie'):
+        return []
     info = album_info(page_html, url)
     album = info['album']
     if not album or not info['photos']:
@@ -209,6 +555,28 @@ def expand_images(page_html, url='', want_video=True):
 def next_page_url(page_html, url=''):
     """下一页：优先 rel=next（新版站点就是这条路），再退路径式页码 +1"""
     if not page_html:
+        return None
+    # lovecutes：分页按钮是 <a href="#" data-page="2">，href 里没有真地址，
+    # 必须由页面内 JSON 的 total_pages 推出 /type/9/page/2/、/article/<id>/page/2/
+    if site_of(url) == 'lovecutes':
+        base, cur, mx = pager_state(page_html, url)
+        if base and mx and cur < mx:
+            return urljoin(url, '%s/%d/' % (base.rstrip('/'), cur + 1))
+        return None
+    # mfsft：列表 /gaoqing/tulie/2_1.html、详情 /gaoqing/photo/<日期>/<id>[_n].html
+    if site_of(url) == 'mfsft':
+        base, cur, mx = pager_state(page_html, url)
+        nxt = page_url(base, cur + 1) if base else None
+        if nxt and mx and cur < mx:
+            return urljoin(url, nxt)
+        return None
+    # wnacg：/photos-index-aid-<aid>.html ↔ /photos-index-page-<n>-aid-<aid>.html
+    #         /albums-index-cate-3.html ↔ /albums-index-page-<n>-cate-3.html
+    if site_of(url) == 'wnacg':
+        base, cur, mx = pager_state(page_html, url)
+        nxt = page_url(base, cur + 1) if base else None
+        if nxt and mx and cur < mx:
+            return urljoin(url, nxt)
         return None
     m = re.search(r'<a[^>]+href="([^"]+)"[^>]*\brel="next"', page_html, re.I)
     if m:
@@ -260,6 +628,65 @@ def pager_state(page_html, url='', strict=True):
             cur = int(m.group(1))
     except Exception:
         pass
+    # lovecutes：翻页是 /type/9/page/2/、/article/<id>/page/2/，
+    # 且 ?page=N 会被忽略（实测返回同一页），只能按路径式拼
+    if site_of(url) == 'lovecutes':
+        m = _RE_LC_PAGER.match(path)
+        if m:
+            base, cur = m.group('base') + '/page', int(m.group('n'))
+        else:
+            base, cur = path.rstrip('/') + '/page', 1
+        mx = 0
+        mt = _RE_LC_TOTAL.search(page_html)
+        if mt:
+            try:
+                mx = int(mt.group(1))
+            except Exception:
+                mx = 0
+        if mx < 2:
+            nums = [int(x) for x in _RE_LC_DATA_PAGE.findall(page_html)]
+            mx = max(nums) if nums else 0
+        return base, cur, mx
+    # mfsft：列表 /gaoqing/tulie/2_1.html、详情 /gaoqing/photo/<日期>/<id>[_n].html
+    # 两种都是 `<base>_<n>.html`，页码只存在于 `_N.html` 这种相对链接里，
+    # 通用兜底会把 2_1.html 的 "2" 当成页码、把 <id> 当成页码，全错。
+    if site_of(url) == 'mfsft':
+        m = _RE_MFSFT_PAGER.match(path)
+        if not m:
+            return '', 1, 0
+        base = m.group('base')
+        cur = int(m.group('n') or 1)
+        # 分页条里是 `<a href='<cat>_2.html'>2</a>` 这种相对地址，
+        # 优先只在 pagelist 段内取；取不到再全页扫（详情页的「下一组美图」不带下划线，不会误伤）
+        seg = page_html or ''
+        mm = re.search(r"class\s*=\s*['\"]pagelist['\"](.*?)</div>", seg, re.S | re.I)
+        if mm:
+            seg = mm.group(1)
+        nums = {int(x) for x in re.findall(r'_(\d{1,3})\.html', seg)}
+        nums.discard(0)
+        return base, cur, (max(nums) if nums else 0)
+    # wnacg：/photos-index-aid-<aid>.html 与 /photos-index-page-<n>-aid-<aid>.html
+    if site_of(url) == 'wnacg':
+        m = _RE_WN_PAGER.match(path)
+        if m:
+            aid = m.group('aid')
+            base = '/photos-index-aid-%s' % aid
+            cur = int(m.group('n') or 1)
+            nums = {int(x) for x in
+                    re.findall(r'/photos-index-page-(\d{1,4})-aid-%s\.html' % aid, page_html or '')}
+            nums.discard(0)
+            return base, cur, (max(nums) if nums else 0)
+        m = _RE_WN_LIST_PAGER.match(path)
+        if m:
+            cid = m.group('cid')
+            base = '/albums-index-cate-%s' % cid
+            cur = int(m.group('n') or 1)
+            nums = {int(x) for x in
+                    re.findall(r'/albums-index-page-(\d{1,4})-cate-%s\.html' % cid,
+                               page_html or '')}
+            nums.discard(0)
+            return base, cur, (max(nums) if nums else 0)
+        return '', 1, 0
     # 站点专属的路径式分页（xchina 等）优先
     m = _RE_PATH_PAGER.match(path)
     if m:

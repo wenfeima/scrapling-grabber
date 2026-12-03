@@ -949,7 +949,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v4.0.8'
+APP_VERSION = 'v4.1.1'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -7873,6 +7873,24 @@ class ScraplingGrabberGUI:
         """
         render_mode = self.render_mode_var.get()
         self._log('抓取模式: %s' % render_mode)
+        # ===== v4.1.1：WordPress 站详情页 301 死循环 → 改走 REST API =====
+        # xiaojiejie.me 用中文 slug 做 permalink，WP 的 redirect_canonical 会 301 到自己，
+        # 任何客户端（含浏览器）都拿不到详情页 HTML（实测 30 跳后报 TooManyRedirects）。
+        # REST API 是唯一出口：/wp-json/wp/v2/posts/<id> 的 content.rendered 就是整帖原图。
+        try:
+            if _site_rules is not None:
+                _api, _pid = _site_rules.wp_post_api(url)
+                if _api:
+                    _r = http_get(_api, headers=BROWSER_HEADERS, timeout=timeout, prefer='direct')
+                    _h = _site_rules.wp_post_html(_r.json(), url)
+                    if _h:
+                        from scrapling import Selector
+                        self._log('站点规则[xiaojiejie]: 详情页 301 死循环，已改走 REST API'
+                                  '（post %s，正文 %d 字节）' % (_pid, len(_h)))
+                        return _h, Selector(_h)
+        except Exception as _wp_e:
+            self._log('站点规则[xiaojiejie]: REST API 兜底失败（回退普通抓取）: %s'
+                      % str(_wp_e)[:90])
         html = ''
         if render_mode == '浏览器模式(CDP)':
             # CDP浏览器模式：连接调试浏览器（9222端口），自动启动，导航到URL后获取HTML
@@ -9604,7 +9622,8 @@ class ScraplingGrabberGUI:
             pass
 
         # 常见的下一页链接文本
-        next_texts = ['下一页', '下页', 'next', 'Next', '>', '»', '后一页', '后页']
+        next_texts = ['下一页', '下页', 'next', 'Next', '>', '»', '后一页', '后页',
+                      '下一頁', '下頁', '後頁', '后頁']   # 繁体站（wnacg 等）写「後頁」
 
         # 常见的分页URL模式
         page_patterns = [
@@ -9745,7 +9764,15 @@ class ScraplingGrabberGUI:
                 return img_urls
 
             def _page_url(n):
-                """第 n 页的地址：路径式 <base>/n，旧站 <dir>n.html"""
+                """第 n 页的地址：路径式 <base>/n，旧站 <dir>n.html，站点专属 <base>_n.html"""
+                # v4.1.1：mfsft 这类 `<base>_<n>.html` 的分页交给站点规则拼
+                try:
+                    if _site_rules is not None:
+                        _pu = _site_rules.page_url(cur_dir, n)
+                        if _pu:
+                            return '%s://%s%s' % (sp0.scheme, sp0.netloc, _pu)
+                except Exception:
+                    pass
                 if style == 'path':
                     return '%s://%s%s/%d' % (sp0.scheme, sp0.netloc, cur_dir.rstrip('/'), n)
                 return '%s://%s%s%d.html' % (sp0.scheme, sp0.netloc, cur_dir, n)
@@ -11337,7 +11364,9 @@ class ScraplingGrabberGUI:
                     except Exception:
                         pass
                     _info = _site_rules.album_info(html, url)
-                    if _info.get('photos'):
+                    # 命名推导只对 xchina 有效；lovecutes 这类站点每页原图都在 HTML 里，
+                    # 由下面的 strict_images 圈定，不参与「按 NNNN.jpg 推全量」
+                    if _info.get('photos') and (_info.get('site') or 'xchina') == 'xchina':
                         _before = len(img_urls)
                         for _u in _site_rules.expand_images(html, url, want_video=_want_v):
                             try_add(_site_rules.normalize_asset(_u))
@@ -11371,11 +11400,70 @@ class ScraplingGrabberGUI:
                                           % len(_drop))
                         self._log('站点规则[%s]: 相册 %s 共 %sP%s（编号 %s 位），'
                                   '页面只给了一部分，按命名规律补出 %d 个直链，最终 %d 张'
-                                  % ('xchina', _info.get('album') or '?', _info.get('photos'),
+                                  % (_site_rules.site_of(url) or 'xchina',
+                                     _info.get('album') or '?', _info.get('photos'),
                                      ('+%sV' % _info.get('videos')) if _info.get('videos') else '',
                                      _info.get('width') or '?', _added, len(img_urls)))
             except Exception as _sre:
                 self._log('站点规则补全失败（忽略，按页面结果继续）: %s' % str(_sre)[:100])
+
+        # ===== v4.1.0：正文图库圈定（lovecutes 这类「页脚塞满推荐位」的站）=====
+        # 实测 lovecutes 一条 192P 的帖子，第 1 页正文只有 10 张，
+        # 通用提取却给出 38 张 —— 多出来的是页脚推荐位的别人的 __cover.jpg。
+        # 站点规则能圈出正文段落时，以它为准（返回 None 表示本站不适用，保留通用结果）。
+        if _site_rules is not None and html:
+            try:
+                _strict = _site_rules.strict_images(html, url)
+                if _strict:
+                    _had = len(img_urls)
+                    img_urls = set(_strict)
+                    if _had > len(img_urls):
+                        self._log('站点规则[%s]: 只取正文图库 %d 张，剔除推荐位/占位图 %d 条'
+                                  % (_site_rules.site_of(url), len(img_urls),
+                                     _had - len(img_urls)))
+            except Exception as _se:
+                self._log('站点规则滤图失败（忽略，按通用结果继续）: %s' % str(_se)[:100])
+
+        # ===== v4.1.1：wnacg 相册页只有缩略图，原图要逐张进「看图页」取签名直链 =====
+        # 实测同一张图：相册页 //t4.qy0.ru/data/t/... 只有 9KB（缩略图），
+        # 看图页 <img id="picarea"> 的 //img5.qy0.ru/data/.../0001.webp?verify=... 才是 200~300KB 原图。
+        # verify 是按文件签名的，换文件名复用令牌必 403，所以只能一张一张打开看图页。
+        if _site_rules is not None and html:
+            try:
+                if _site_rules.site_of(url) == 'wnacg':
+                    _vps = _site_rules.view_pages(html, url)
+                    if _vps:
+                        _cap = 600
+                        _use = _vps[:_cap]
+                        if len(_vps) > _cap:
+                            self._log('站点规则[wnacg]: 本页看图页 %d 个，只取前 %d 张'
+                                      % (len(_vps), _cap))
+                        self._log('站点规则[wnacg]: 相册页只有缩略图，逐个打开 %d 个看图页取原图...'
+                                  % len(_use))
+
+                        def _one_view(_vp):
+                            try:
+                                _r = http_get(_vp, headers=BROWSER_HEADERS, timeout=25,
+                                              referer=url, prefer='direct')
+                                _hh = _r.content.decode('utf-8', 'replace')
+                                return _site_rules.full_from_view(_hh, _vp)
+                            except Exception:
+                                return ''
+
+                        _fulls = []
+                        with ThreadPoolExecutor(max_workers=6) as _ex:
+                            for _u in _ex.map(_one_view, _use):
+                                if _u and _u not in _fulls:
+                                    _fulls.append(_u)
+                        if _fulls:
+                            img_urls = set(_fulls)
+                            self._log('站点规则[wnacg]: 取到 %d 张原图（已替掉相册页缩略图）'
+                                      % len(_fulls))
+                        else:
+                            self._log('站点规则[wnacg]: 看图页一张都没解析出来，退回相册页缩略图')
+            except Exception as _we:
+                self._log('站点规则[wnacg] 原图展开失败（忽略，按相册页结果继续）: %s'
+                          % str(_we)[:100])
 
         # ===== v3.1.52：缩略图地址统一折算成原图直链，并去重 =====
         # 页面里同一张图常有两种地址（0020_600x0.webp 和 0020.jpg），不归一化就会把
