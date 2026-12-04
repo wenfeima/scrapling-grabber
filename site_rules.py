@@ -1317,6 +1317,78 @@ def _xc_fallback_album(url, title='', model=''):
     return 'untitled' 
 
 
+# v4.2.8 三层结构：这些通用串绝不能单独当「套图文件夹」名。
+# 同模特下多本套图一旦共用一个固定名，img_001.jpg 就会从 1 重新编号互相覆盖
+# —— v4.2.5「全部」事故、v4.2.6「正片」事故都是同一个病。
+_XC_GENERIC_FOLDER = {
+    '全部', '全部套图', '正片', '全部作品', '套图', '写真', '合集', '作品', '作品集',
+    '图片', '照片', '默认', '未命名', 'untitled', '未识别模特', '未命名画廊',
+    '国模套图', '日模套图', '街拍', '秀人网', '私购流出', '书籍扫描',
+}
+
+
+def _xc_flat_folder(raw, model, series, url='', title='', vol=''):
+    """v4.2.8 三层结构的末层（套图文件夹）名
+
+    用户定稿：沿用「原来的整条标题」命名，只把**站名后缀**、**模特名**、
+    尾部 `- 分类` 段去掉；书名号原样保留。用户给的对照：
+
+        慕慕Momo《蛙吹梅雨 学生服 Asui Tsuyu》 - 国模套图 - 小黄书 xChina
+        → 小黄书xChina\\慕慕Momo\\《蛙吹梅雨 学生服 Asui Tsuyu》
+
+    退化路径：标题剥完只剩空 / 纯通用串 / 模特名时，改用「合集 + 期号」
+    或标题派生名，保证同模特下多本套图不会撞进同一目录互相覆盖
+    （img_001.jpg 从 1 重新编号 —— v4.2.5「全部」、v4.2.6「正片」事故同源）。
+    """
+    def _n(x):
+        return re.sub(r'[\s\-–—_·:：]+', '', str(x or '')).lower()
+
+    s = clean_title(str(raw or '').strip(), url).strip(' -–—_·:：')
+    # 1) 去掉模特名：完整写法（含英文注音）与纯汉字主体，出现一次就删一次
+    han = re.sub(r'[A-Za-z]+$', '', str(model or '')).strip()
+    for cand in (model, han):
+        cand = (cand or '').strip()
+        if not cand or cand == _NO_MODEL_DIR or len(cand) < 2:
+            continue
+        i = s.lower().find(cand.lower())
+        if i >= 0:
+            s = (s[:i] + s[i + len(cand):]).strip(' -–—_·:：')
+            break
+    # 2) 去掉尾部 `- <分类>` 段（只有短末段才算分类，长末段是书名的一部分）
+    seg = re.split(r'\s+[-–—]\s+', s)
+    if len(seg) >= 2 and len(seg[-1]) <= 16:
+        s = ' - '.join(seg[:-1]).strip(' -–—_·:：')
+    # 3) 尾部括号里是杂志名冗余才剥；期号括号（Vol.8181）原样留着 —— 它保证唯一
+    mp = re.search(r'[（(][^（()）]{0,30}[)）]\s*$', s)
+    if mp and not _RE_VOL_PAREN.search(mp.group(0)):
+        s = s[:mp.start()].strip(' -–—_·:：')
+    # 4) 剥完只剩期号括号 → 规范成 Vol.xxxx；街拍标题里的「：」规整成空格
+    if re.match(r'^\s*[（(]\s*(?:Vol|No)\.?\s*[Nn]?\s*\d{1,5}\s*[)）]\s*$', s, re.I):
+        mv = _RE_VOL_PAREN.search(s)
+        if mv:
+            s = 'Vol.%s' % mv.group(2)
+    s = re.sub(r'\s*[：:]\s*', ' ', s)
+    s = re.sub(r'\s{2,}', ' ', s).strip(' -–—_·:：')
+
+    generic = {_n(x) for x in _XC_GENERIC_FOLDER}
+    if (not s) or _n(s) in generic or _n(s) == _n(model):
+        # 先试「合集 + 期号」这个原来的命名方式，再退到标题派生名
+        if vol:
+            s = ('%s Vol.%s' % (series, vol)).strip() if series else 'Vol.%s' % vol
+        else:
+            s = _xc_fallback_album(url, title, model) or 'untitled'
+            for cand in (model, han):
+                cand = (cand or '').strip()
+                if cand and cand != _NO_MODEL_DIR and len(cand) >= 2 \
+                        and s.lower().startswith(cand.lower()):
+                    rest = s[len(cand):].strip(' -–—_·:：')
+                    if rest:
+                        s = rest
+                    break
+    # 最后再防一次「文件夹名 == 模特名」（分类层取消后 clash 只剩模特层）
+    return _xc_guard_name(s, model, '', url, title, vol) or s
+
+
 def _xc_crumb_items(h):
     """解析面包屑成 [名称…]（去掉纯图标/空项）
 
@@ -1358,7 +1430,17 @@ def _xc_meta(page_html, url='', title=''):
         # 大类：台湾工作室 / 日本工作室 / 各国其他套图 / 中国工作室
         # 分类：JVID / FRIDAY / PANS / 国模套图 / 日模套图 / 街拍 …
         series = items[-2] if items[-2] not in _XC_NON_SERIES else ''
-        model, album = _xc_title_split(items[-1])
+        last = items[-1]
+        # v4.2.8：街拍类末项是整条套图标题（`醉美龙亚湾 第六篇：朱可儿 绿色瑜伽裤`），
+        # 走 _xc_title_split 会把整条标题当成模特名 → 模特层变成套图名。
+        # 和旧版 HTML 面包屑分支保持一致：按「：」拆出真人模特 + 书名。
+        split = _xc_album_split(last) if _RE_ALBUM_HINT.search(last) else None
+        if split:
+            head, mm, desc = split
+            model = clean_model(mm)
+            album = ' '.join(x for x in (head, desc) if x).strip()
+        else:
+            model, album = _xc_title_split(last)
     elif len(items) >= 2:
         last = items[-1]
         split = _xc_album_split(last) if _RE_ALBUM_HINT.search(last) else None
@@ -1600,49 +1682,43 @@ def split_series(name):
 def save_subpath(page_html, url, title=''):
     """拼保存路径（尚未 sanitize，调用方再走 safe_dirname）
 
-    固定四层：`站名 / 模特名 / 合集 / 套图`
-        小黄书xChina\\朱可儿\\秀人网\\Vol.10934
-        小黄书xChina\\朱可儿\\街拍\\醉美龙亚湾 第六篇 绿色瑜伽裤
-    合集认不出来时该层给 ''（调用方会跳过空段，退化成三层）。
+    v4.2.8：固定**三层** `站名 / 模特名 / 套图文件夹`
+        小黄书xChina\\朱可儿\\私购流出 Vol.10934
+        小黄书xChina\\八木芽子\\国模套图 战术套装
+        蕾丝猫\\鱼子酱\\XiuRen 秀人 Vol.n560 鱼子酱蕾丝文胸开衩长裙
+
+    用户 2026-12-04 定稿：四层（中间多一个「合集/分类」层）太深太乱，压回三层。
+    第三层沿用 `set_title()` 这套「原来的命名方式」（合集+期号 / 书名 / 标题派生），
+    但把站名后缀与模特名前缀剥掉 —— 这两样已经各自占了一层路径，名字里再带一遍纯属重复。
+    合集不再单独占层，能带上就并进文件夹名；固定串一律不许当文件夹名（会覆盖图）。
+    e-hentai 没有模特概念，仍是两层 `E-Hentai\\<画廊名>`。
     """
     site = site_name(url)
     # v4.2.3：e-hentai 没有「模特」概念，一个画廊就是一个目录：E-Hentai\<画廊名>
     if site_of(url) == 'ehentai':
         return [site, clean_title(title, url) or '未命名画廊']
     model = clean_model(model_name(page_html, url)) or _NO_MODEL_DIR
-    third = set_title(title, url, model, page_html)
+    # v4.2.8：文件夹名直接由「原来的整条标题」派生，只去掉站名后缀 / 模特名 / 尾部分类。
+    # 用户对照：慕慕Momo《蛙吹梅雨 学生服 Asui Tsuyu》 - 国模套图 - 小黄书 xChina
+    #        → 小黄书xChina\慕慕Momo\《蛙吹梅雨 学生服 Asui Tsuyu》
+    raw = title or ''
+    if not raw:
+        mh = _RE_XC_H1.search(page_html or '')
+        if mh:
+            raw = _html.unescape(_RE_TAG_STRIP.sub(' ', mh.group(1))).strip()
 
     if site_of(url) == 'xchina':
         _m, series, vol, album = _xc_meta(page_html, url, title)
         series = (series or '').strip('《》〈〉【】〖〗 ')
         if not series and not album:
             # 页面没给面包屑（详情页抓失败 / 只给了标题）：退回标题解析，
-            # 至少把「模特《书名》」拆开，不要整串塞进第四层。
+            # 把「模特《书名》」里的模特补出来，别让第二层落成「未识别模特」。
             _tm, _tb = _xc_title_split(clean_title(title, url))
             if _tm and model == _NO_MODEL_DIR:
                 model = _tm
-            if _tb:
-                album = _tb
-        if album:
-            # 街拍类：面包屑末项就是套图标题
-            name = _join_album_vol(album, vol)
-        elif vol:
-            name = 'Vol.%s' % vol
-        elif album:
-            name = album
-        else:
-            # v4.2.6：第三层**再也不许退化成「全部」/「正片」** —— 固定串会让同模特
-            # 同分类的多本套图互相覆盖（img_001.jpg 从 1 重新编号）。兜底必须是唯一的：
-            # 用标题本身（天然唯一），剥不干净就交给 _xc_fallback_album 统一清洗。
-            name = _xc_fallback_album(url, title, model)
-        name = _xc_guard_name(name, model, series, url, title, vol)
-        return [site, model, series, name]
+        return [site, model, _xc_flat_folder(raw, model, series, url, title, vol)]
 
-    # 其他站：`XiuRen 秀人 Vol.n560 鱼子酱…` 这类能拆就拆成「合集 + 套图」
-    series, rest = split_series(third)
-    if series:
-        return [site, model, series, rest]
-    return [site, model, '', third]
+    return [site, model, _xc_flat_folder(raw, model, '', url, title, '')]
 
 
 

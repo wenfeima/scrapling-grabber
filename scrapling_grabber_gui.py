@@ -1009,7 +1009,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v4.2.7'
+APP_VERSION = 'v4.2.8'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -4870,12 +4870,13 @@ class ScraplingGrabberGUI:
                 self._log('已复制帖子链接: %s' % url)
 
     def _post_dir(self, root, page_html, url, title, domain=''):
-        """v4.2.0：保存目录四层 —— <站名>/<模特名>/<合集>/<套图>
+        """v4.2.8：保存目录三层 —— <站名>/<模特名>/<套图文件夹>
 
-            小黄书xChina\\朱可儿\\秀人网\\Vol.10934
-            小黄书xChina\\朱可儿\\街拍\\醉美龙亚湾 第六篇 绿色瑜伽裤
+            小黄书xChina\\朱可儿\\私购流出 Vol.10934
+            小黄书xChina\\八木芽子\\国模套图 战术套装
 
-        合集认不出来时该层留空，退化成三层（不会多出空目录名）。
+        用户定稿：四层太深太乱，压回三层；文件夹名沿用原来的命名方式，
+        但去掉站名后缀与模特名前缀（这两样已经各自占了一层）。
         取不到模特名时用「未识别模特」占位，保持层级不破坏结构（也好一眼看出来）。
         """
         import re as _re
@@ -4895,7 +4896,7 @@ class ScraplingGrabberGUI:
         for i, p in enumerate(parts):
             try:
                 out.append(_site_rules.safe_dirname(p, fallback='未命名',
-                                                    limit=60 if i < 2 else (40 if i == 2 else 80)))
+                                                    limit=60 if i < 2 else 80))
             except Exception:
                 out.append((_re.sub(r'[\\/:*?"<>|]+', '_', str(p or ''))[:80] or '未命名'))
         # v4.1.6：模特层归并——同一个人不同写法（`心上可` / `心上可Flora`）钉到同一目录，
