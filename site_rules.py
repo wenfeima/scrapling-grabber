@@ -27,8 +27,11 @@
 """
 import html as _html
 import json
+import os
 import re
-from urllib.parse import urljoin, urlsplit, urlunsplit
+import threading
+import unicodedata
+from urllib.parse import urljoin, urlsplit, urlunsplit, unquote
 
 # ===== CDN 域名 =====
 # 新版：img.xchina01.com（主）、r2.xchina01.com（封面/海报）
@@ -155,6 +158,346 @@ _RE_WN_PICAREA_ALT = re.compile(
     r"""<img[^>]*?\bsrc\s*=\s*["']([^"']+?)["'][^>]*?\bid\s*=\s*["']picarea["']""", re.I)
 
 
+# ===== lesmao（蕾丝猫，www.lesmao.co）=====
+# 结构（2026-12 实测）：
+#   列表页  /                     → 每页 40 张卡片，翻页 /?page=2（共 700+ 页）
+#   帖子页  /thread-<tid>-<page>-1.html
+#           ← Discuz 三段式：第 3 段才是页码，第 4 段是「从第几楼来」
+#           每页 10 张正文图，第 2 页是 011~020
+#   ⚠️ 页面明写「本套图片共 125 P 可免费浏览 20 P」——免费只有 20 张（2 页）。
+#      第 3 页会把第 2 页内容原样再发一遍（软 404），所以「到没到头」只能靠
+#      「这页没有新图」判定，不能信分页器（分页器最多只到 2）。
+#   图片    https://img.leisimao.me/1178/T/<系列>/<套号>/<套号>_001_xxx_5760_8640.webp
+#          /1178/ 只有这一档：去掉 /T/、换 B/L/O/orig/1920/2000 全部 404（实测）。
+#          单张 40~100KB 属正常（1178px 宽），**它不是缩略图**——
+#          拿「最小尺寸 100KB」去筛会把整帖筛空，这是「抓不全」的头号原因。
+#   干扰    正文之外还有站标 /logo.png、列表封面 img.leisimao.me/500/H/<系列>/<套号>.webp，
+#          以及侧栏别人的封面。正文只认 div.thread-gallery 段（10 张）。
+LS_SITE_HOSTS = ('lesmao.co', 'www.lesmao.co')
+_RE_LS_THREAD = re.compile(r'^/thread-(?P<tid>\d+)-(?P<n>\d+)-(?P<from>\d+)\.html$')
+# totalImages 在 Next.js 的 flight 数据里是转义过的（\"totalImages\":125）
+_RE_LS_TOTAL = re.compile(r'\\?"totalImages\\?"\s*:\s*(\d+)')
+# 本套图片共 125 P 可免费浏览 <!-- -->20<!-- --> P
+_RE_LS_FREE = re.compile(r'可免费浏览\s*(?:<!--\s*-->)?\s*(\d+)')
+_RE_LS_IMG = re.compile(
+    r"""(?:src|data-src|data-original)\s*=\s*["']"""
+    r"""(https?://img\.leisimao\.me/1178/[^"']+?\.(?:webp|jpe?g|png|avif))["']""", re.I)
+
+
+def _is_ls_host(host):
+    h = (host or '').lower()
+    return h in LS_SITE_HOSTS or h.endswith('.lesmao.co')
+
+
+# ===== 4khd（4KHD，www.4khd.com）=====
+# 结构（2026-12 实测）：
+#   入口     / → 200/102KB 的 WordPress 首页，12 张卡片，翻页 /page/2
+#   ⚠️ 按出口 IP 分流：直连或多数机场出口会 **302 到 ydf5yx.uuss.uk/4khd.php**，
+#      那是个 2.9KB 的广告跳转壳（再 JS 跳 vafpd.uuss.uk 的 SW 套壳页，正文 0 张图）。
+#      只有走系统代理（本机 127.0.0.1:10808）才拿到真站。壳页特征：含 4khd.php / scss.js。
+#   详情     /content/<两位分类>/<slug>.html → **一页给完全部图**，没有帖内分页
+#   图片     https://i0.wp.com/pic.4khd.com/.../w1300-rw/<名>-001.webp
+#            Jetpack 代理，**可直连**；pic.4khd.com 原域 301 → yt4.googleusercontent.com，
+#            直连会撞广告壳，所以统一用 i0.wp.com 这一路。
+#   干扰     正文末尾另有 9 张 w1090-h1500-p-k-no-rw 的「相关推荐」，不是本套，
+#            按「文件名末三位编号」筛掉它们（18 张会被数成 27 张）。
+FOURKHD_SITE_HOSTS = ('4khd.com', 'www.4khd.com')
+_RE_4K_POST = re.compile(r'^/content/[^/]+/[^/]+\.html$')
+_RE_4K_IMG = re.compile(
+    r'''(?:src|data-src|data-lazy-src)\s*=\s*["']'''
+    r'''(https://i0\.wp\.com/pic\.4khd\.com/[^"']+?)["']''', re.I)
+_RE_4K_COUNT = re.compile(r'[\[]([^\[\]]*?)(\d{1,4})\s*photos?[\]]', re.I)
+_RE_4K_NUM = re.compile(r'-\d{3}\.(?:webp|jpe?g|png|avif)(?:\?|$)', re.I)
+_RE_4K_RELATED = re.compile(r'w1090-h1500-p-k-no-rw', re.I)
+
+
+def _is_4k_host(host):
+    h = (host or '').lower()
+    return h in FOURKHD_SITE_HOSTS or h.endswith('.4khd.com')
+
+
+# ===== v4.2.3 e-hentai / exhentai =====
+# 画廊页里**一张图都没有**：缩略图是 CSS 雪碧图
+#   <div id="gdt" class="gt200"><a href=".../s/<key>/<gid>-1">
+#       <div title="Page 1: IMG_0674.jpg" style="background:url(....webp) -0px 0 no-repeat"></div></a>
+# 一个 <img> 都不出现，通用提取拿到 0 张 → 「标题抓到了、图 0/0」。
+# 真正的图在每张的 image page（/s/<key>/<gid>-<n>）里，只能逐页取。
+_EH_HOSTS = ('e-hentai.org', 'exhentai.org')
+
+
+def _is_eh_host(host):
+    h = (host or '').lower()
+    if h in ('forums.e-hentai.org', 'ehwiki.org'):
+        return False
+    return h in _EH_HOSTS or h.endswith('.e-hentai.org') or h.endswith('.exhentai.org')
+
+
+_RE_EH_G_PATH = re.compile(r'^/g/(\d+)/([0-9a-f]{10})', re.I)
+_RE_EH_LEN = re.compile(r'Length:\s*</td>\s*<td[^>]*>\s*([\d,]+)\s*(?:pages?|images?)', re.I)
+_RE_EH_GTD = re.compile(r'<div[^>]+id="gdt"', re.I)
+
+
+def eh_gallery_info(page_html, url=''):
+    """画廊页 → {gid, token, total, norm, title}
+
+    total 来自详情表 `Length: 6 pages`（e-hentai 一张图算一「页」）。
+    norm 是去掉 `?torrents=1` 之类参数的规范画廊地址 —— 用户从收藏夹/种子页点进来的
+    常常是 `?torrents=1` 变体，那种页面没有缩略图区，必须回到 norm 再抓。
+    """
+    h = page_html or ''
+    info = {'gid': '', 'token': '', 'total': 0, 'norm': '', 'title': '', 'host': ''}
+    try:
+        sp = urlsplit(url or '')
+        info['host'] = (sp.netloc or 'e-hentai.org').lower()
+        m = _RE_EH_G_PATH.match(sp.path or '')
+        if m:
+            info['gid'], info['token'] = m.group(1), m.group(2)
+    except Exception:
+        pass
+    if not info['gid']:
+        m = re.search(r'var\s+gid\s*=\s*(\d+)', h)
+        if m:
+            info['gid'] = m.group(1)
+    if not info['token']:
+        m = re.search(r'var\s+token\s*=\s*"([0-9a-f]{10})"', h, re.I)
+        if m:
+            info['token'] = m.group(1)
+    m = _RE_EH_LEN.search(h)
+    if m:
+        try:
+            info['total'] = int(m.group(1).replace(',', ''))
+        except Exception:
+            info['total'] = 0
+    if info['gid'] and info['token']:
+        info['norm'] = 'https://%s/g/%s/%s/' % (info['host'], info['gid'], info['token'])
+    m = re.search(r'<h1[^>]*id="gn"[^>]*>(.*?)</h1>', h, re.S)
+    if not m:
+        m = re.search(r'<title>(.*?)</title>', h, re.S)
+    if m:
+        info['title'] = _html.unescape(_RE_TAG_STRIP.sub(' ', m.group(1))).strip()
+    return info
+
+
+def eh_image_pages(page_html, base_url=''):
+    """画廊页（某一页 20 张）→ 该页所有 image page 的绝对 URL（顺序保持页面顺序）"""
+    h = page_html or ''
+    m = _RE_EH_GTD.search(h)
+    if not m:
+        return []
+    i = m.start()
+    end = h.find('<div class="gtb"', i)
+    if end < 0:
+        end = h.find('id="cdiv"', i)
+    seg = h[i:end] if end > i else h[i:i + 200000]
+    host = ''
+    try:
+        host = (urlsplit(base_url or '').netloc or '').lower()
+    except Exception:
+        pass
+    if not host:
+        host = 'e-hentai.org'
+    out = []
+    for x in re.findall(r'href="([^"]*?/s/[0-9a-f]{10}/\d+-\d+)"', seg, re.I):
+        x = _html.unescape(x)
+        if x.startswith('//'):
+            x = 'https:' + x
+        elif x.startswith('/'):
+            x = 'https://%s%s' % (host, x)
+        if x not in out:
+            out.append(x)
+    return out
+
+
+_RE_EH_TORRENT = re.compile(r'href="(https?://[^"]+\.torrent[^"]*)"', re.I)
+
+
+def eh_torrent_page_url(gid, token, host='e-hentai.org'):
+    """右栏「种子下载 (N)」点开的是这个弹窗页（不是 ?torrents=1）"""
+    if not gid or not token:
+        return ''
+    return 'https://%s/gallerytorrents.php?gid=%s&t=%s' % (host, gid, token)
+
+
+def eh_torrents(page_html, base_url=''):
+    """gallerytorrents.php 弹窗页 → 种子直链列表
+
+    实测链接形如
+        https://ehtracker.org/get/4376984/er153wyoeictz6fgdq/5e63....torrent
+    中间那段 key 是访问弹窗页时现给的，所以必须「先抓弹窗页、再取链接」，不能自己拼。
+    """
+    out = []
+    for x in _RE_EH_TORRENT.findall(page_html or ''):
+        x = _html.unescape(x)
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def eh_image_url(page_html, url=''):
+    """image page → (图片直链, 文件名)
+
+    优先页面里显示的那张（`<img id="img" src=...>`，hath.network 的 webp，免登录就能下）。
+    `Download original`（/fullimg/...）是原始尺寸，但**必须登录**，未登录会被重定向到登录页，
+    所以只在没有 #img 时才退回它。
+    """
+    h = page_html or ''
+    m = re.search(r'<img[^>]*\bid="img"[^>]*\bsrc="([^"]+)"', h, re.I)
+    if not m:
+        m = re.search(r'<img[^>]*\bsrc="([^"]+)"[^>]*\bid="img"', h, re.I)
+    if m:
+        u = _html.unescape(m.group(1)).strip()
+        if u:
+            fn = unquote(u.split('?')[0].rsplit('/', 1)[-1]) or ''
+            return u, fn
+    m = re.search(r'href="(https?://[^"]+/fullimg/[^"]+)"[^>]*>\s*Download original', h, re.I)
+    if m:
+        u = _html.unescape(m.group(1)).strip()
+        fn = unquote(u.split('?')[0].rsplit('/', 1)[-1]) or ''
+        return u, fn
+    return '', ''
+
+
+def is_gateway_shell(page_html):
+    """4khd 的「广告跳转壳」判定
+
+    真站是 WordPress：首页 100KB+、详情页 80KB+，正文有 entry-content。
+    壳页只有 2.7~3KB，特征是 4khd.php / scss.js / uuss.uk，且绝无 entry-content。
+    命中时调用方应改用系统代理重取，而不是继续解析。
+    """
+    h = page_html or ''
+    if not h:
+        return False
+    if '4khd.php' in h or 'uuss.uk' in h:
+        return True
+    if len(h) < 6000 and 'entry-content' not in h:
+        # 只对 4khd 域名调用，这里再兜一层大小判据
+        return '4KHD' in h or '4khd' in h.lower()
+    return False
+
+
+def _4k_album_info(page_html, url=''):
+    """4khd 详情页：标题 / 声明张数（标题里的 [874MB-18photos]）"""
+    info = {'site': '4khd', 'album': '', 'photos': 0, 'videos': 0, 'width': 0,
+            'dir': '', 'title': '', 'tags': [], 'kind': 'album', 'evidence': ''}
+    h = page_html or ''
+    mt = re.search(r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+    raw = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', mt.group(1))).strip() if mt else ''
+    raw = re.sub(r'\s*[-–|]\s*4KHD\s*$', '', raw, flags=re.I).strip()
+    info['title'] = _html.unescape(raw)[:120]
+    m = _RE_4K_COUNT.search(info['title'])
+    if m:
+        info['photos'] = int(m.group(2))
+        info['evidence'] = 'title-count=%sphotos' % m.group(2)
+    try:
+        path = urlsplit(url or '').path
+    except Exception:
+        path = ''
+    ms = re.match(r'^/content/[^/]+/([^/]+)\.html$', path)
+    if ms:
+        info['album'] = ms.group(1)
+    return info
+
+
+def fourkhd_gallery_images(page_html, url=''):
+    """4khd 正文图：只取 entry-content 里带 `-001` 这种编号的 i0.wp.com 图
+
+    正文末尾的 9 张相关推荐没有编号（w1090-h1500-p-k-no-rw），
+    直接按 img 全收会把 18 张数成 27 张，还会把别人的套图下进来。
+    """
+    out = []
+    if not page_html:
+        return out
+    m = re.search(r'class="[^"]*entry-content[^"]*"', page_html)
+    if not m:
+        return out
+    seg = page_html[m.end():]
+    cut = len(seg)
+    for marker in ('<footer', '</article', 'id="comments"'):
+        i = seg.find(marker)
+        if 0 < i < cut:
+            cut = i
+    seg = seg[:cut]
+    seen = set()
+    for raw in _RE_4K_IMG.findall(seg):
+        u = _html.unescape(raw).strip()
+        if not u:
+            continue
+        if _RE_4K_RELATED.search(u):
+            continue
+        if not _RE_4K_NUM.search(u):
+            continue
+        key = u.split('?', 1)[0]
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(u)
+    return out
+
+
+def _ls_album_info(page_html, url=''):
+    """lesmao 帖子页信息：标题 / tid / 声明总张数 / 免费可看张数
+
+    张数页面上写了两层：
+      「本套图片共 125 P 可免费浏览 20 P」→ photos=125（真实总数），free=20（免费上限）
+    免费上限决定能翻到第几页（20 张 = 2 页 × 10），日志要同时给出，
+    否则用户会以为工具少抓了 105 张。
+    """
+    info = {'site': 'lesmao', 'album': '', 'photos': 0, 'videos': 0, 'width': 0,
+            'dir': '', 'title': '', 'tags': [], 'kind': 'album', 'evidence': '', 'free': 0}
+    h = page_html or ''
+    try:
+        m = _RE_LS_THREAD.match(urlsplit(url or '').path or '')
+    except Exception:
+        m = None
+    if m:
+        info['album'] = 'thread-%s' % m.group('tid')
+    mt = re.search(r'<h1[^>]*>(.*?)</h1>', h, re.S | re.I)
+    if not mt:
+        mt = re.search(r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+    raw = re.sub(r'\s+', ' ', re.sub(r'<[^>]+>', '', mt.group(1))).strip() if mt else ''
+    raw = re.sub(r'\s*[-–|]\s*蕾丝猫\s*$', '', raw)
+    raw = re.sub(r'\s*-\s*第\s*\d+\s*页\s*$', '', raw)
+    info['title'] = _html.unescape(raw)[:120]
+    t = _RE_LS_TOTAL.search(h)
+    if t:
+        info['photos'] = int(t.group(1))
+        info['evidence'] = 'declared=%sP' % t.group(1)
+    f = _RE_LS_FREE.search(h)
+    if f:
+        info['free'] = int(f.group(1))
+        info['evidence'] += ('/' if info['evidence'] else '') + 'free=%sP' % f.group(1)
+    return info
+
+
+def ls_gallery_images(page_html, url=''):
+    """lesmao 帖子页「正文图区」里的图（只认 div.thread-gallery 段）
+
+    通用提取会把站标 /logo.png、列表封面 500/H/<系列>/<套号>.webp 一起收进来
+    （每帖 10 张正文 → 被数成 12 张），封面还会白占下载线程。这里按段落圈定。
+    """
+    out = []
+    if not page_html:
+        return out
+    m = re.search(r'class\s*=\s*["\'][^"\']*thread-gallery[^"\']*["\']', page_html)
+    if not m:
+        return out
+    seg = page_html[m.end():]
+    cut = len(seg)
+    for marker in ('classic-picvip', 'pager-section', '<script'):
+        i = seg.find(marker)
+        if 0 < i < cut:
+            cut = i
+    seg = seg[:cut]
+    for raw in _RE_LS_IMG.findall(seg):
+        u = _html.unescape(raw).strip()
+        if not u or '/1178/T/' not in u:
+            continue
+        full = urljoin(url or '', u)
+        if full not in out:
+            out.append(full)
+    return out
+
+
 def _is_xjj_host(host):
     h = (host or '').lower()
     return h in XJJ_SITE_HOSTS or h.endswith('.xiaojiejie.me')
@@ -186,7 +529,824 @@ def site_of(url):
         return 'xiaojiejie'
     if _is_wn_host(host):
         return 'wnacg'
+    if _is_ls_host(host):
+        return 'lesmao'
+    if _is_4k_host(host):
+        return '4khd'
+    if _is_eh_host(host):
+        return 'ehentai'
     return None
+
+
+# ===== 保存目录：站点名 / 模特名 / 套图 =====
+# v4.1.4：目录从「域名/整条网页标题」改成固定三层
+#   <保存根>/<站名>/<模特名>/<套图标题>/
+# 用站名而不是域名：域名带着 www. 和一堆镜像子域（en./tw./es./kr.），
+# 同一个站建出七八个目录；而整条 <title> 又长又重复（" - 私购流出 - 小黄书 xChina"），
+# 在同一目录下平铺上千个。
+SITE_DISPLAY = {
+    'xchina': '小黄书xChina',
+    'lovecutes': '爱妹子',
+    'mfsft': '免费私房图',
+    'xiaojiejie': '小姐姐么',
+    'wnacg': '绅士漫画',
+    'lesmao': '蕾丝猫',
+    '4khd': '4KHD',
+    'ehentai': 'E-Hentai',
+}
+
+_NO_MODEL_DIR = '未识别模特'
+
+_WIN_BAD_CHARS = re.compile(r'[\\/:*?"<>|\r\n\t]+')
+_WIN_RESERVED = {'CON', 'PRN', 'AUX', 'NUL'} | {'COM%d' % i for i in range(1, 10)} \
+    | {'LPT%d' % i for i in range(1, 10)}
+
+
+def safe_dirname(name, fallback='未命名', limit=60):
+    """把任意文本变成能落盘的目录名（Windows 非法字符 / 保留名 / 超长 / 结尾点空格）"""
+    s = _html.unescape(str(name or '')).strip()
+    s = _WIN_BAD_CHARS.sub('_', s)
+    s = re.sub(r'\s+', ' ', s).strip(' .')
+    if not s:
+        return fallback
+    if s.split('.')[0].upper() in _WIN_RESERVED:
+        s = '_' + s
+    s = s[:limit].strip(' .')
+    return s or fallback
+
+
+def site_name(url):
+    """站点显示名：认识的站给中文/品牌名，不认识的退回主域（去掉 www.）"""
+    key = site_of(url)
+    if key and key in SITE_DISPLAY:
+        return SITE_DISPLAY[key]
+    try:
+        host = (urlsplit(url or '').netloc or '').lower().split(':')[0]
+    except Exception:
+        return '未知站点'
+    host = host[4:] if host.startswith('www.') else host
+    return host or '未知站点'
+
+
+# ===== 模特名归并 =====
+# 同一个人在不同页面写法会变，直接落盘就会并排长出两个目录，图被拆成两半：
+#     心上可Flora / 心上可   ·   杨晨晨Yome / 杨晨晨   ·   xiuren白露 / 白露
+# 所以先把名字压成「身份指纹」（剥掉英文/罗马字注音），再用持久化表把同一指纹
+# 钉到同一个目录名上，首次见到的写法为准。
+_CJK_CH = re.compile(r'[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\u3040-\u30ff\uac00-\ud7af]')
+_LAT_CH = re.compile(r'[A-Za-z]')
+_SEP_CHARS = ' \t\u3000-–—_·.．・/／'
+_RE_BRACKET = re.compile(r'[（(][^）)]{0,24}[）)]')
+# 书名号/方头括号里是「套图名」，不是人名：`金允希Yuki《私购流出》`
+_RE_BOOK_TAG = re.compile(r'《[^》]{0,40}》|〈[^〉]{0,40}〉|【[^】]{0,40}】|〖[^〗]{0,40}〗')
+# 双人/多人合集的连接符（ NFKC 之后全角 ＆ ＋ 已归一成半角）
+_MULTI_SEP = re.compile(r'[&+、]')
+
+
+def _char_runs(s):
+    """按「汉字·假名·谚文 | 拉丁 | 数字 | 分隔符 | 其它」切成段"""
+    runs, cur, kind = [], '', ''
+    for ch in s:
+        if _CJK_CH.match(ch):
+            k = 'cjk'
+        elif _LAT_CH.match(ch):
+            k = 'lat'
+        elif ch.isdigit():
+            k = 'num'
+        elif ch in _SEP_CHARS:
+            k = 'sep'
+        else:
+            k = 'oth'
+        if k == kind:
+            cur += ch
+        else:
+            if cur:
+                runs.append((kind, cur))
+            cur, kind = ch, k
+    if cur:
+        runs.append((kind, cur))
+    return runs
+
+
+def model_core(name):
+    """模特名的「身份指纹」——剥掉可有可无的拼音/罗马字注音，只留主体
+
+        心上可Flora → 心上可        杨晨晨Yome → 杨晨晨
+        xiuren白露  → 白露          Yeha (예하) → yeha
+        金允希Yuki《私购流出》 → 金允希      （书名号里是套图名，不是人名）
+        金允希Yuki&梨霜儿 → 梨霜儿&金允希   （双人：按人排序后拼，写法顺序不影响）
+
+    带数字的不并（`陈小花` 与 `陈小花2` 可能是两个人），纯拉丁名整体小写当指纹。
+    """
+    s = unicodedata.normalize('NFKC', _html.unescape(str(name or '')))
+    s = _RE_BOOK_TAG.sub(' ', s)                       # 《套图名》不属于人名
+    s = _RE_BRACKET.sub(' ', s)                        # 括号里的补充说明不算身份
+    parts = [p for p in _MULTI_SEP.split(s) if p.strip()]
+    if len(parts) > 1:                                 # 双人/多人合集
+        cores = sorted(c for c in (_single_core(p) for p in parts) if c)
+        return '&'.join(cores)
+    return _single_core(s)
+
+
+def _single_core(s):
+    runs = _char_runs(s)
+    cjk = ''.join(t for k, t in runs if k == 'cjk')
+    lat = ''.join(t for k, t in runs if k == 'lat')
+    if any(k == 'num' for k, _t in runs):
+        return ''.join(t for k, t in runs if k != 'sep').lower()
+    if len(cjk) >= 2:
+        return cjk
+    if len(lat) >= 2:
+        return lat.lower()
+    return ''.join(t for k, t in runs if k != 'sep').lower()
+
+
+def clean_model(name):
+    """模特名洗掉「套图名 / 期号 / 张数」这类非人名词，能直接当目录名用
+
+        金允希Yuki《私购流出》   → 金允希Yuki
+        金允希Yuki&梨霜儿《私购流出》 → 金允希Yuki&梨霜儿
+        杨晨晨Yome（Vol. 08996）  → 杨晨晨Yome
+        Yeha (예하)              → 保留（括号里是另一个名字，不是噪声）
+    """
+    s = str(name or '')
+    s = _RE_BOOK_TAG.sub(' ', s)
+    s = _RE_VOL_PAREN.sub(' ', s)
+    s = re.sub(r'[（(]\s*\d{1,4}\s*(?:P|张|photos?)\s*[）)]', ' ', s, flags=re.I)
+    s = re.sub(r'\s+', ' ', s).strip(' -–—_·,，')
+    return s
+
+
+_ALIAS_LOCK = threading.Lock()
+
+
+class ModelRegistry:
+    """把「同一模特的不同写法」钉到同一个目录名上（首次见到的写法为准）
+
+    存储：%LOCALAPPDATA%\\WebGrabber\\model_alias.json
+          {"xchina||心上可": "心上可Flora"}
+
+    三条规则：
+      1. 新写法与已登记的名字指纹相同 → 直接用已登记目录（只打一行提示，不新建）
+      2. 已登记目录还是**空的**，而新写法更完整（前缀相同且更长）→ 改名为更全的名字
+      3. 首次登记时先看磁盘上有没有「同一人的既有目录」（老版本已下的），有就沿用，
+         免得同一批图被拆到新旧两个目录；多个候选时取文件最多的那个
+    """
+
+    def __init__(self, log=None):
+        self.log = log
+        self._dirty = False
+        base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+        self.path = os.path.join(base, 'WebGrabber', 'model_alias.json')
+        self.data = {}
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                self.data = {str(k): str(v) for k, v in obj.items() if v}
+        except Exception:
+            self.data = {}
+
+    # --- 输出 ---
+    def _msg(self, text):
+        if self.log:
+            try:
+                self.log(text)
+            except Exception:
+                pass
+
+    def _save(self):
+        if not self._dirty:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            tmp = self.path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(self.data, f, ensure_ascii=False, indent=1, sort_keys=True)
+            os.replace(tmp, self.path)
+            self._dirty = False
+        except Exception:
+            pass
+
+    # --- 磁盘探查 ---
+    def _site_dirs(self, site_path):
+        try:
+            return [n for n in os.listdir(site_path)
+                    if os.path.isdir(os.path.join(site_path, n))]
+        except Exception:
+            return []
+
+    def _img_count(self, site_path, name):
+        """该模特目录下的实际文件数（含一层套图子目录）——判断哪边已经下过东西。
+        返回 -1 表示目录不存在；返回 0 表示建了目录但一张都没下（可以安全改名）。"""
+        p = os.path.join(site_path, name)
+        if not os.path.isdir(p):
+            return -1
+        n = 0
+        try:
+            for child in os.listdir(p):
+                cp = os.path.join(p, child)
+                if os.path.isfile(cp):
+                    n += 1
+                elif os.path.isdir(cp):
+                    try:
+                        n += sum(1 for c2 in os.listdir(cp)
+                                 if os.path.isfile(os.path.join(cp, c2)))
+                    except Exception:
+                        pass
+        except Exception:
+            return -1
+        return n
+
+    def _find_existing(self, site_path, core, exclude=()):
+        """在站点目录下找「同一指纹」的既有目录，文件多的优先，其次名字更全的"""
+        cands = []
+        for name in self._site_dirs(site_path):
+            if name in exclude or name == _NO_MODEL_DIR:
+                continue
+            if model_core(name) != core:
+                continue
+            cands.append((self._img_count(site_path, name), len(name), name))
+        if not cands:
+            return ''
+        cands.sort(reverse=True)
+        return cands[0][2]
+
+    # --- 主入口 ---
+    def resolve(self, site_dir, model_dir, site_path=''):
+        core = model_core(model_dir)
+        if not core or not model_dir or model_dir == _NO_MODEL_DIR:
+            return model_dir
+        key = '%s||%s' % (site_dir, core)
+
+        with _ALIAS_LOCK:
+            cur = self.data.get(key)
+
+            if cur == model_dir:
+                return cur
+
+            if cur:
+                # 规则 3 补：上次登记的目录已不存在（换了保存根/被删）→ 重扫
+                if site_path and os.path.isdir(site_path) \
+                        and not os.path.isdir(os.path.join(site_path, cur)):
+                    alt = self._find_existing(site_path, core, exclude=(cur,))
+                    if alt and alt != model_dir:
+                        self.data[key] = alt
+                        self._dirty = True
+                        self._save()
+                        self._msg('  模特归并: 「%s」→「%s」（磁盘既有目录）' % (model_dir, alt))
+                        return alt
+                # 规则 2：旧目录还是空的，新写法更完整 → 升级成更全的名字
+                if (len(model_dir) > len(cur) and model_dir.startswith(cur)
+                        and self._img_count(site_path, cur) == 0):
+                    old_p = os.path.join(site_path, cur)
+                    new_p = os.path.join(site_path, model_dir)
+                    try:
+                        if os.path.isdir(old_p) and not os.path.isdir(new_p):
+                            os.rename(old_p, new_p)
+                        self.data[key] = model_dir
+                        self._dirty = True
+                        self._save()
+                        self._msg('  模特归并: 「%s」补全为「%s」（旧目录为空，已改名）'
+                                  % (cur, model_dir))
+                        return model_dir
+                    except Exception:
+                        pass
+                # 规则 1：归并到已登记的名字
+                self._msg('  模特归并: 「%s」→「%s」（同一人，按已建目录落盘）'
+                          % (model_dir, cur))
+                return cur
+
+            # 首次登记：先找老目录
+            alt = self._find_existing(site_path, core) if site_path else ''
+            if alt and alt != model_dir:
+                self.data[key] = alt
+                self._dirty = True
+                self._save()
+                self._msg('  模特归并: 「%s」→「%s」（磁盘已有同人目录）' % (model_dir, alt))
+                return alt
+
+            self.data[key] = model_dir
+            self._dirty = True
+            self._save()
+            return model_dir
+
+
+class ModelIdRegistry(ModelRegistry):
+    """模特身份主键表：`站名||模特ID` → 目录名
+
+    存储：%LOCALAPPDATA%\\WebGrabber\\model_id.json
+          {"小黄书xChina||5f21a825c4812": "朱可儿Flora"}
+
+    为什么还要这张表
+    ----------------
+    `ModelRegistry` 靠「名字指纹」归并，前提是名字里还能看出是同一个人
+    （`心上可` / `心上可Flora` 能对上）。但站的显示名会变得面目全非：
+        相册标题「心上可Flora（Vol. 10934）」
+        相册标题「心上可Flora（Vol. 1197）」
+        模特页标题「朱可儿」
+        另一些页「朱可儿Flora」「Barbie可儿」「Zhu Ke Er（朱可儿Flower）」
+    这四种写法的汉字主体完全不同，指纹对不上 → 一个人被拆成四个目录。
+
+    实测这些相册页的**模特胶囊**是同一份数据：
+        <a href="/model/5f21a825c4812">朱可儿</a>   ← 同一个人所有套图都挂这个 ID
+    所以用 ID 当身份主键：第一次见到这个 ID 时决定目录名，之后无论显示名变成什么，
+    一律回到同一个目录。这是「按名字猜」升级成「按站点主键认人」。
+    """
+
+    def __init__(self, log=None):
+        super().__init__(log=log)
+        base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+        self.path = os.path.join(base, 'WebGrabber', 'model_id.json')
+        self.data = {}
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                self.data = {str(k): str(v) for k, v in obj.items() if v}
+        except Exception:
+            self.data = {}
+
+    def resolve_id(self, site_dir, mid, canon_name, raw_name='', site_path=''):
+        """返回该模特 ID 应落盘的目录名
+
+        - 表里已有且目录还在 → 直接用它（显示名再怎么变都不新建目录）
+        - 没有 → 先把「胶囊规范名」和「标题里的名」都交给名字级归并表，
+          取已下过图最多的那个；然后把两个名字的指纹都钉到它上面
+        """
+        if not mid:
+            return _registry(self.log).resolve(site_dir, canon_name or raw_name, site_path)
+        key = '%s||%s' % (site_dir, mid)
+
+        # 注意：这一段**不能**包在 `_ALIAS_LOCK` 里 —— 下面的 reg.resolve() 内部也要拿
+        # 同一把 threading.Lock（不可重入），包进去会直接死锁：抓取线程挂住、
+        # 整个任务像卡死一样不报错（本项目实测踩过）。
+        cur = self.data.get(key)
+        if cur and (not site_path or os.path.isdir(os.path.join(site_path, cur))):
+            if cur not in (canon_name, raw_name):
+                self._msg('  模特ID归并: %s「%s」→「%s」（同一模特页，不再新建目录）'
+                          % (mid, raw_name or canon_name, cur))
+            return cur
+
+        reg = _registry(self.log)
+        picks = []
+        for nm in (canon_name, raw_name):
+            nm = (nm or '').strip()
+            if not nm or nm == _NO_MODEL_DIR:
+                continue
+            try:
+                picks.append(reg.resolve(site_dir, nm, site_path))
+            except Exception:
+                continue
+        picks = list(dict.fromkeys(picks))
+        if not picks:
+            return _NO_MODEL_DIR
+        best = max(picks, key=lambda n: self._img_count(site_path, n))
+
+        # 两个写法都钉到 best，下次不管标题写哪个都不会分叉
+        with _ALIAS_LOCK:
+            for nm in (canon_name, raw_name):
+                nm = (nm or '').strip()
+                if nm and nm != _NO_MODEL_DIR:
+                    c = model_core(nm)
+                    if c:
+                        reg.data['%s||%s' % (site_dir, c)] = best
+            reg._dirty = True
+            reg._save()
+
+            self.data[key] = best
+            self._dirty = True
+            self._save()
+        if raw_name and raw_name != best:
+            self._msg('  模特ID归并: %s「%s」→「%s」（首次登记，之后按 ID 落盘）'
+                      % (mid, raw_name, best))
+        return best
+
+
+_REGISTRY_CACHE = {}
+
+
+def _registry(log=None):
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    path = os.path.join(base, 'WebGrabber', 'model_alias.json')
+    reg = _REGISTRY_CACHE.get(path)
+    if reg is None:
+        reg = ModelRegistry(log=log)
+        _REGISTRY_CACHE[path] = reg
+    elif log is not None:
+        reg.log = log
+    return reg
+
+
+def _id_registry(log=None):
+    """模特 ID 表（独立缓存，和名字表互不干扰）"""
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    path = os.path.join(base, 'WebGrabber', 'model_id.json')
+    reg = _REGISTRY_CACHE.get(path)
+    if reg is None:
+        reg = ModelIdRegistry(log=log)
+        _REGISTRY_CACHE[path] = reg
+    elif log is not None:
+        reg.log = log
+    return reg
+
+
+def resolve_model_dir(root, site_dir, model_dir, log=None, page_html='', url=''):
+    """主程序入口：返回该模特最终应落盘的那一层目录名（已做的都是目录名的等值替换）
+
+    xchina 优先按「模特 ID」认人（同一个人所有套图都挂同一个 /model/<id>），
+    取不到 ID 才退回名字指纹归并。
+    """
+    site_path = os.path.join(root or '', site_dir) if root else ''
+    try:
+        # e-hentai 的「第二层」是画廊名，不是模特名 —— 别往别名表里塞
+        if url and site_of(url) == 'ehentai':
+            return model_dir
+        if page_html and site_of(url) == 'xchina':
+            mid, canon = xc_model_id(page_html, model_dir)
+            if mid:
+                return _id_registry(log).resolve_id(site_dir, mid, canon or model_dir,
+                                                    model_dir, site_path)
+        return _registry(log).resolve(site_dir, model_dir, site_path)
+    except Exception:
+        return model_dir
+
+
+_RE_TITLE_SITE_SUFFIX = re.compile(
+    r'\s*[-–—|]\s*(?:小黄书\s*xChina|xChina|蕾丝猫|爱妹子|4KHD|小姐姐么|绅士漫画|E-?Hentai(?:\s+Galleries)?)\s*$', re.I)
+_RE_TITLE_PAGE_SUFFIX = re.compile(r'\s*[-_—]\s*第\s*\d+\s*页\s*$')
+_RE_TITLE_VIEWER_IDX = re.compile(r'\s*\(\s*\d+\s*/\s*\d+\s*\)\s*$')
+
+
+def clean_title(title, url=''):
+    """去掉标题里的站名/页码后缀——站名已经占了一层目录，标题里再挂一遍纯属重复"""
+    t = str(title or '').strip()
+    t = _RE_TITLE_SITE_SUFFIX.sub('', t)
+    t = _RE_TITLE_PAGE_SUFFIX.sub('', t)
+    t = _RE_TITLE_VIEWER_IDX.sub('', t)
+    return t.strip()
+
+
+# --- 模特名提取 ---
+# xchina 相册页的模特是一颗头像胶囊：<a href="/model/<id>" …>…xiuren白露</a>
+_RE_XC_MODEL_LINK = re.compile(
+    r'<a[^>]+href="[^"]*/model/[0-9a-zA-Z]{6,}"[^>]*>(.*?)</a\s*>', re.I | re.S)
+# 「模特：xxx」/「Model: xxx」（xchina 模特主页标题就是这么写的）
+_RE_MODEL_LABEL = re.compile(
+    r'(?:模特|女优|Model|model)\s*[:：]\s*([^\s<>|/\\\-–—]{1,24})')
+
+# 系列前缀（秀人系套图的标题格式：XiuRen 秀人 Vol.n560 <模特><服装描述>）
+_RE_SERIES_LATIN = re.compile(r'^(?:[A-Za-z][A-Za-z0-9&.\-]{1,14})\s+')
+_RE_SERIES_CJK = re.compile(
+    r'^(?:秀人网|秀人|语画界|尤物馆|星颜社|嗲囡囡|克拉女神|魅妍社|兔几盟|爱蜜社|尤美|萌缚|'
+    r'美媛馆|花漾|摄乐园)\s*')
+_RE_SERIES_VOL = re.compile(r'^(?:Vol|No)\.?\s*[Nn]?\s*\d{1,5}\s*', re.I)
+_RE_LEAD_BRACKET = re.compile(r'^[\[【（(][^\]】）)]{1,16}[\]】）)]\s*')
+
+# 标题里「服装/场景/姿态」词：模特名和描述是粘连的，靠这些词的首次出现位置切开
+_DESC_WORDS = (
+    '蕾丝', '文胸', '内衣', '内裤', '吊袜', '长袜', '丝袜', '黑丝', '白丝', '肉丝', '网袜',
+    '长裙', '短裙', '连衣裙', '半身裙', '包臀', '百褶', '纱裙', '旗袍', '制服', '衬衫',
+    '西装', '吊带', '背心', '短裤', '热裤', '泳装', '比基尼', '睡衣', '睡裙', '浴袍',
+    '外套', '风衣', '毛衣', '针织', '牛仔', '皮衣', '透视', '薄纱', '裸足', '高跟', '凉鞋',
+    '木饰', '墙面', '暖光', '倒影', '窗边', '床上', '沙发', '浴室', '泳池', '海边', '沙滩',
+    '卧室', '酒店', '室内', '室外', '光影', '写真', '套图', '摄影', '私购', '纯欲', '性感',
+    '轻熟', '御姐', '甜妹', '少女', '纯白', '黑色', '红色', '蓝色', '粉色', '紫色',
+)
+
+
+def _strip_series_prefix(t):
+    """剥掉 XiuRen / 秀人 / Vol.n560 这类系列前缀，留下「模特名+描述」"""
+    s = t or ''
+    for _ in range(4):
+        before = s
+        s = _RE_LEAD_BRACKET.sub('', s)
+        s = _RE_SERIES_LATIN.sub('', s)
+        s = _RE_SERIES_CJK.sub('', s)
+        s = _RE_SERIES_VOL.sub('', s)
+        if s == before:
+            break
+    return s.strip(' -–—_')
+
+
+def _model_from_title(t):
+    """从「模特名+服装描述」粘连的标题里切出模特名；切不准就返回空（不硬猜）"""
+    s = _strip_series_prefix(t)
+    if not s:
+        return ''
+    cut = len(s)
+    for w in _DESC_WORDS:
+        i = s.find(w)
+        if 1 < i < cut:
+            cut = i
+    cand = s[:cut].strip(' -–—_·')
+    if 2 <= len(cand) <= 10:
+        return cand
+    # 整串都很短（就是个人名）才会走到这
+    if 2 <= len(s) <= 6:
+        return s
+    return ''
+
+
+def _4k_model_from_title(t):
+    """4KHD：标题 = 「模特名(罗马音+韩文) + 作品名」，如 `Yeha (예하) patreon订阅`"""
+    m = re.match(r"^([A-Za-z][A-Za-z0-9 .'\-]{0,18}?)(?:\s*\(([^)]{1,16})\))?\s+\S", t or '')
+    if not m:
+        return ''
+    base = (m.group(1) or '').strip(' .-')
+    if len(base) < 2:
+        return ''
+    return ('%s (%s)' % (base, m.group(2).strip())) if m.group(2) else base
+
+
+# 面包屑：`首页 › 套图 › 秀人网旗下 › 私购流出 › 杨晨晨Yome`
+# 最后一项是模特，倒数第二项是合集（photo-series）。这是 xchina 最可靠的来源——
+# 页面上的 /model/<id> 胶囊有时是推荐位的别的模特，取第一个会把「心上可Flora」
+# 的套图塞进「朱可儿」目录。
+_RE_XC_CRUMB_NAV = re.compile(r'aria-label="[^"]*面包屑[^"]*"[^>]*>(.*?)</nav>', re.S | re.I)
+_RE_XC_CRUMB_ITEM = re.compile(r'<(a|span)\b([^>]*)>(.*?)</\1\s*>', re.S | re.I)
+_RE_XC_H1 = re.compile(r'<h1[^>]*>(.*?)</h1>', re.S | re.I)
+_RE_VOL_PAREN = re.compile(r'[（(]\s*(Vol|No)\.?\s*[Nn]?\s*(\d{1,5})\s*[)）]', re.I)
+_XC_NON_SERIES = {'首页', '套图', '模特', '模特/女优', '全部作品', '相册', '视频'}
+# 面包屑最后一项「像套图标题而不是模特名」的特征：
+#   `醉美龙亚湾 第二篇：盛夏 飞雀`   `xxx Vol.123`
+_RE_ALBUM_HINT = re.compile(r'[：:]|第\s*[一二三四五六七八九十百零〇\d]{1,4}\s*[篇期章]|(?:Vol|No)\.', re.I)
+
+
+def _xc_album_split(txt):
+    """`醉美龙亚湾 第二篇：盛夏 飞雀` -> ('醉美龙亚湾 第二篇', '盛夏', '飞雀')"""
+    t = re.sub(r'\s+', ' ', str(txt or '')).strip()
+    m = re.match(r'^(.*?)\s*[：:]\s*(.+)$', t)
+    if not m:
+        return None
+    head, tail = m.group(1).strip(), m.group(2).strip()
+    if not head or not tail:
+        return None
+    toks = [x for x in tail.split(' ') if x]
+    if not toks:
+        return None
+    return head, toks[0], ' '.join(toks[1:]).strip()
+
+
+
+def _xc_crumb_items(h):
+    """解析面包屑成 [名称…]（去掉纯图标/空项）"""
+    m = _RE_XC_CRUMB_NAV.search(h or '')
+    if not m:
+        return []
+    out = []
+    for _tag, _attrs, body in _RE_XC_CRUMB_ITEM.findall(m.group(1)):
+        txt = re.sub(r'\s+', ' ', _RE_TAG_STRIP.sub(' ', body)).strip()
+        if txt and txt not in out:
+            out.append(txt)
+    return out
+
+
+def _xc_meta(page_html, url='', title=''):
+    """xchina 相册页 -> (模特, 合集, 期号, 套图名)
+
+    实测标题形态（2026-12）：
+        杨晨晨Yome（Vol. 08996） - 私购流出 - 小黄书 xChina
+        娜比 - 秀人网 - 小黄书 xChina
+        Evelyn艾莉《私购流出》 - 私购流出 - 小黄书 xChina
+        醉美龙亚湾 第二篇：盛夏 飞雀（魔镜街拍：魂魄） - 街拍 - 小黄书 xChina
+
+    前三种：面包屑「最后一项=模特、倒数第二项=合集」。
+    最后一种（街拍类合集）面包屑最后一项是**套图标题**，模特藏在 `：` 后面，
+    这时返回第 4 项 album，供 set_title 直接当第三层目录名。
+    """
+    h = page_html or ''
+    items = _xc_crumb_items(h)
+    model = series = album = ''
+    if len(items) >= 2:
+        last = items[-1]
+        split = _xc_album_split(last) if _RE_ALBUM_HINT.search(last) else None
+        if split:
+            head, mm, desc = split
+            model = clean_model(mm)
+            series = items[-2] if items[-2] not in _XC_NON_SERIES else ''
+            album = ' '.join(x for x in (head, desc) if x).strip()
+        else:
+            model = last
+            series = items[-2]
+            if series in _XC_NON_SERIES:
+                series = ''
+    # 期号：标题/正文里的 `（Vol. 08996）`
+    mt = re.search(r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+    raw = _html.unescape(_RE_TAG_STRIP.sub('', mt.group(1))) if mt else (title or '')
+    raw = clean_title(raw, url)
+    vol = ''
+    mv = _RE_VOL_PAREN.search(raw) or _RE_VOL_NO.search(raw)
+    if mv:
+        vol = mv.group(2)
+    if not model:
+        # 面包屑缺失：退到 h1（`杨晨晨Yome（Vol. 08996）`）
+        mh = _RE_XC_H1.search(h)
+        cand = re.sub(r'\s+', ' ', _RE_TAG_STRIP.sub(' ', mh.group(1))).strip() if mh else ''
+        if not cand:
+            cand = re.split(r'\s+[-–—]\s+', raw)[0] if raw else ''
+        cand = clean_model(cand)
+        model = cand if 1 < len(cand) <= 30 else ''
+    if not series:
+        # 面包屑残缺：标题是「模特 - 合集 - 站名」，取中间段
+        seg = [s.strip() for s in re.split(r'\s+[-–—]\s+', raw) if s.strip()]
+        if len(seg) >= 2:
+            series = _RE_VOL_PAREN.sub('', seg[1]).strip()
+    # 面包屑项本身也可能写成「模特《套图》」，统一洗一遍
+    return (clean_model(model), series.strip('《》〈〉【】〖〗 '), vol,
+            clean_title(album).strip(' -–—_'))
+
+
+
+def _xc_model(h, url, title=''):
+    return _xc_meta(h, url, title)[0]
+
+
+_RE_XC_MODEL_LINK = re.compile(
+    r'<a[^>]+href="[^"]*?/model/([0-9a-zA-Z]{8,})"[^>]*>(.*?)</a>', re.S | re.I)
+
+
+def _xc_model_links(page_html):
+    """页面上所有「模特胶囊」链接 → [(ID, 链接文字)]，去掉功能性文字"""
+    out = []
+    for m in _RE_XC_MODEL_LINK.finditer(page_html or ''):
+        mid = m.group(1)
+        txt = re.sub(r'\s+', ' ', _RE_TAG_STRIP.sub(' ', m.group(2))).strip()
+        if any(k in txt for k in ('查看', '全部作品', '套图', '更多', '所有')):
+            txt = ''
+        out.append((mid, txt))
+    return out
+
+
+def xc_model_id(page_html, expect=''):
+    """相册页 → (模特ID, 胶囊上的规范名)
+
+    同一个人所有套图都挂在同一个 `/model/<id>` 上，即使标题里的显示名一直在变
+    （`朱可儿Flora` / `心上可Flora` / `Barbie可儿` / `Zhu Ke Er（朱可儿Flower）`）。
+    所以拿 ID 当身份主键，比拿名字猜可靠得多。
+
+    `expect` 给「标题里猜出来的模特名」时，优先挑汉字有交集的胶囊
+    （页面侧栏还会列一串「热门模特」，光取第一个容易抓到别人）。
+    """
+    links = _xc_model_links(page_html)
+    if not links:
+        return '', ''
+    # 有 expect（标题/面包屑里猜出来的名字）→ 找汉字有交集的那个胶囊
+    if expect:
+        eh = set(re.findall(r'[\u4e00-\u9fff]', expect))
+        if eh:
+            for mid, txt in links:
+                if txt and eh & set(re.findall(r'[\u4e00-\u9fff]', txt)):
+                    return mid, txt
+    # 没有 expect 或对不上 → 取**页面里最先出现**的那个胶囊。
+    # 正文胶囊在标题区（前面），侧栏「热门模特」在页面底部（后面）；
+    # 按出现次数取反而可能被侧栏抢走（同一模特在侧栏出现两三次很正常）。
+    return links[0][0], links[0][1]
+
+
+def model_name(page_html, url=''):
+    """取「模特名」——只认真凭实据，取不到返回 ''（调用方回落到「未识别模特」）"""
+    h = page_html or ''
+    key = site_of(url)
+
+    if key == 'xchina':
+        # 1) 模特主页标题直接写着「模特：xiuren白露」
+        mt = re.search(r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+        if mt:
+            mm = _RE_MODEL_LABEL.search(_RE_TAG_STRIP.sub(' ', mt.group(1)))
+            if mm:
+                return mm.group(1)
+        # 2) 面包屑最后一项（相册页最准）
+        name = _xc_model(h, url)
+        if name:
+            return name
+        # 3) 相册页的模特胶囊链接（面包屑都没有时才用，可能是推荐位）
+        for seg in _RE_XC_MODEL_LINK.findall(h):
+            name = re.sub(r'\s+', ' ', _RE_TAG_STRIP.sub(' ', seg)).strip()
+            if 2 <= len(name) <= 30 and name not in ('模特', '查看模特全部作品'):
+                return name
+        return ''
+
+    mt = re.search(r'<title[^>]*>(.*?)</title>', h, re.S | re.I)
+    title = clean_title(_RE_TAG_STRIP.sub('', mt.group(1)) if mt else '', url)
+
+    if key == '4khd':
+        return _4k_model_from_title(title)
+
+    # 显式标签优先（部分站详情页会写「模特：xxx」）
+    mm = _RE_MODEL_LABEL.search(_RE_TAG_STRIP.sub(' ', h)[:30000])
+    if mm:
+        return mm.group(1)
+
+    if key == 'lesmao':
+        return _model_from_title(title)
+
+    # 不认识的站：标题没有任何可信的模特线索，不猜
+    return ''
+
+
+# 套图名：标题里常写成 `<模特>《私购流出》（Vol. 0332） - 私购流出 - 小黄书`，
+# 第三层目录只要「系列 + 期号」，别把模特名和重复的分类名再抄一遍。
+_RE_BOOK_TITLE = re.compile(r'《([^》]{1,40})》')
+_RE_VOL_NO = re.compile(r'(Vol|No|NO|VOL)\.?\s*[Nn]?\s*(\d{1,5})', re.I)
+
+
+def set_title(title, url='', model='', page_html=''):
+    """第三层目录名：优先「系列名 + 期号」，否则用清理后的整条标题"""
+    t = clean_title(title, url)
+    if not t:
+        return 'untitled'
+    if model and (t == model or re.sub(r'^(?:模特|Model)\s*[:：]\s*', '', t) == model):
+        return '全部套图'
+    if site_of(url) == 'xchina':
+        # 合集名 + 期号：`私购流出 Vol.08996` / `秀人网`
+        _, series, vol, album = _xc_meta(page_html, url, title)
+        if album:
+            # 街拍类合集：面包屑末项本身就是套图标题（`醉美龙亚湾 第二篇 飞雀`）
+            return '%s Vol.%s' % (album, vol) if vol else album
+        if series:
+            return '%s Vol.%s' % (series, vol) if vol else series
+        body = _RE_VOL_PAREN.sub('', t).strip(' -–—_')
+        if model and body.lower().startswith(model.lower()):
+            body = body[len(model):].strip(' -–—_')
+        body = re.split(r'\s+[-–—]\s+', body)[0].strip() if body else ''
+        if body:
+            return body
+        # 只剩一个期号可用（`杨晨晨Yome（Vol. 08996）` 摘掉模特名后为空）
+        if vol:
+            return 'Vol.%s' % vol
+    m_series = _RE_BOOK_TITLE.search(t)
+    series = (m_series.group(1) or '').strip() if m_series else ''
+    m_vol = _RE_VOL_NO.search(t)
+    if series:
+        # 去掉尾部重复的分类名：`SM白い縄《书籍扫描》 - 书籍扫描`
+        t = re.sub(r'\s*[-–—]\s*%s\s*$' % re.escape(series), '', t)
+        if m_vol:
+            tag = 'Vol' if m_vol.group(1).lower().startswith('vol') else 'No'
+            return '%s %s.%s' % (series, tag, m_vol.group(2))
+        return series
+    # 没有《》系列名：把开头重复的模特名摘掉（4KHD 标题是「模特名 + 作品名」）
+    if model:
+        base = re.sub(r'\s*\(.*?\)\s*$', '', model).strip()
+        for cand in (model, base):
+            if cand and t.lower().startswith(cand.lower()):
+                t = t[len(cand):].lstrip(' -–—_·:：')
+                break
+        if not t.strip():
+            return '全部套图'
+    # xchina 把 photo-series 分类挂在标题最后：`SM白い縄 - 书籍扫描`
+    seg = re.split(r'\s+[-–—]\s+', t)
+    if len(seg) >= 2 and len(seg[-1]) <= 16:
+        t = ' - '.join(seg[:-1])
+    return t or 'untitled'
+
+
+_RE_SERIES_VOL = re.compile(
+    r'^\s*([^\[\]（）()]{1,24}?)\s+((?:Vol|No)\.?\s*[Nn]?\s*\d{1,5}.*)$', re.I)
+
+
+def split_series(name):
+    """把 `私购流出 Vol.11185` 拆成 ('私购流出', 'Vol.11185')；拆不开返回 ('', 原名)"""
+    s = re.sub(r'\s+', ' ', str(name or '')).strip()
+    m = _RE_SERIES_VOL.match(s)
+    if not m:
+        return '', s
+    return m.group(1).strip(), m.group(2).strip()
+
+
+def save_subpath(page_html, url, title=''):
+    """拼保存路径（尚未 sanitize，调用方再走 safe_dirname）
+
+    固定四层：`站名 / 模特名 / 合集 / 套图`
+        小黄书xChina\\朱可儿\\秀人网\\Vol.10934
+        小黄书xChina\\朱可儿\\街拍\\醉美龙亚湾 第六篇 绿色瑜伽裤
+    合集认不出来时该层给 ''（调用方会跳过空段，退化成三层）。
+    """
+    site = site_name(url)
+    # v4.2.3：e-hentai 没有「模特」概念，一个画廊就是一个目录：E-Hentai\<画廊名>
+    if site_of(url) == 'ehentai':
+        return [site, clean_title(title, url) or '未命名画廊']
+    model = clean_model(model_name(page_html, url)) or _NO_MODEL_DIR
+    third = set_title(title, url, model, page_html)
+
+    if site_of(url) == 'xchina':
+        _m, series, vol, album = _xc_meta(page_html, url, title)
+        series = (series or '').strip('《》〈〉【】〖〗 ')
+        if album:
+            # 街拍类：面包屑末项就是套图标题
+            name = '%s Vol.%s' % (album, vol) if vol else album
+        elif vol:
+            name = 'Vol.%s' % vol
+        else:
+            name = third if third not in (series, model, '') else '全部'
+        return [site, model, series, name]
+
+    # 其他站：`XiuRen 秀人 Vol.n560 鱼子酱…` 这类能拆就拆成「合集 + 套图」
+    series, rest = split_series(third)
+    if series:
+        return [site, model, series, rest]
+    return [site, model, '', third]
+
 
 
 def normalize_asset(url):
@@ -216,6 +1376,10 @@ def album_info(page_html, url=''):
         return _xjj_album_info(h, url)
     if site_of(url) == 'wnacg':
         return _wn_album_info(h, url)
+    if site_of(url) == 'lesmao':
+        return _ls_album_info(h, url)
+    if site_of(url) == '4khd':
+        return _4k_album_info(h, url)
 
     m = _RE_ALBUM_ID.search(url or '')
     if m:
@@ -493,6 +1657,13 @@ def page_url(base, n):
     m = re.match(r'^/albums-index-cate-(\d+)$', b)
     if m:
         return '/albums-index-page-%d-cate-%s.html' % (int(n), m.group(1))
+    # lesmao：/thread-<tid>-<page>-1.html —— 页码在第三段，第四段固定 1
+    m = re.match(r'^/thread-(\d+)$', b)
+    if m:
+        return '/thread-%s-%d-1.html' % (m.group(1), int(n))
+    # 4khd：列表 /page/2（首页本身不带 /page/1）
+    if b == '/page' or b.endswith('/page'):
+        return '%s/%d' % (b.rstrip('/'), int(n))
     return None
 
 
@@ -514,6 +1685,14 @@ def strict_images(page_html, url=''):
         if not _RE_MFSFT_PAGER.match(urlsplit(url or '').path):
             return None
         return mfsft_gallery_images(page_html, url) or None
+    if site == 'lesmao':
+        if not _RE_LS_THREAD.match(urlsplit(url or '').path or ''):
+            return None
+        return ls_gallery_images(page_html, url) or None
+    if site == '4khd':
+        if not _RE_4K_POST.match(urlsplit(url or '').path or ''):
+            return None
+        return fourkhd_gallery_images(page_html, url) or None
     return None
 
 
@@ -526,7 +1705,7 @@ def expand_images(page_html, url='', want_video=True):
     # lovecutes 每页 10 张原图全都写在 HTML 里，不需要按命名推导；
     # 它的图片走 /static/images/<日期>/<slug>/xxx-001.jpg，套 xchina 的 CDN 规律只会造出假地址
     # mfsft / xiaojiejie 同理：图片地址毫无规律（hash 文件名），只能逐页翻、逐帖取
-    if site_of(url) in ('lovecutes', 'mfsft', 'xiaojiejie'):
+    if site_of(url) in ('lovecutes', 'mfsft', 'xiaojiejie', 'lesmao'):
         return []
     info = album_info(page_html, url)
     album = info['album']
@@ -578,6 +1757,18 @@ def next_page_url(page_html, url=''):
         if nxt and mx and cur < mx:
             return urljoin(url, nxt)
         return None
+    # lesmao 帖子页：/thread-<tid>-<n>-1.html；列表页仍交给通用逻辑（?page=N）
+    if site_of(url) == 'lesmao':
+        try:
+            _p = urlsplit(url or '').path or ''
+        except Exception:
+            _p = ''
+        if _RE_LS_THREAD.match(_p):
+            base, cur, mx = pager_state(page_html, url)
+            nxt = page_url(base, cur + 1) if base else None
+            if nxt and mx and cur < mx:
+                return urljoin(url, nxt)
+            return None
     m = re.search(r'<a[^>]+href="([^"]+)"[^>]*\brel="next"', page_html, re.I)
     if m:
         return urljoin(url, _html.unescape(m.group(1)))
@@ -687,6 +1878,30 @@ def pager_state(page_html, url='', strict=True):
             nums.discard(0)
             return base, cur, (max(nums) if nums else 0)
         return '', 1, 0
+    # lesmao 帖子页：/thread-<tid>-<n>-1.html —— 页码在第三段。
+    # 通用兜底会把这个路径当成「没有页码」（末尾是 -1.html，前面不是 /），
+    # 于是帖内翻页永远探不到页数；列表页（/?page=N）仍走通用逻辑。
+    if site_of(url) == 'lesmao':
+        m = _RE_LS_THREAD.match(path)
+        if m:
+            tid = m.group('tid')
+            cur = int(m.group('n'))
+            nums = {int(x) for x in
+                    re.findall(r'/thread-%s-(\d+)-\d+\.html' % tid, page_html or '')}
+            nums.discard(0)
+            return '/thread-%s' % tid, cur, (max(nums) if nums else 0)
+    # 4khd：列表 /page/<n>；详情页 /content/... 一页给完，别当成分页
+    if site_of(url) == '4khd':
+        if _RE_4K_POST.match(path):
+            return '', 1, 0
+        m = re.match(r'^(?P<base>.*?)/page/(?P<n>\d+)/?$', path)
+        if m:
+            base, cur = m.group('base') + '/page', int(m.group('n'))
+        else:
+            base, cur = path.rstrip('/') + '/page', 1
+        nums = {int(x) for x in re.findall(r'/page/(\d{1,4})', page_html or '')}
+        nums.discard(0)
+        return base, cur, (max(nums) if nums else 0)
     # 站点专属的路径式分页（xchina 等）优先
     m = _RE_PATH_PAGER.match(path)
     if m:

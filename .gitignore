@@ -67,3 +67,11 @@ venv/
 !/全能网页助手_GUI_v3.1.49.exe
 !/全能网页助手_GUI_v4.0.8.exe
 !/全能网页助手_GUI_v4.0.8.spec
+
+# ===== 开发工具白名单（_*.py 的通配太狠，这几个是长期在用的正式工具）=====
+!_tool_merge_models.py
+!_tool_model_alias.py
+!_tool_fix_layout.py
+!_merge_run.py
+!_test_queue_smoke.py
+!全能网页助手_GUI_v4.2.4.spec

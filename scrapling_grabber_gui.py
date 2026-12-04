@@ -577,6 +577,51 @@ def split_legacy_page_range(text):
     return parse_page_range('1', t)
 
 
+def system_proxy():
+    """读「系统代理」的真实地址（Windows 注册表优先，取不到再退回环境变量）
+
+    为什么需要这个：curl_cffi 的 `trust_env=True` 只认 CA/环境变量，
+    **不会把代理真正挂到请求上**（实测 4khd：设了 trust_env 仍直连，
+    结果 302 到广告壳；显式 s.proxies 才是 200/82KB 的真页）。
+    所以代理通道必须自己把地址填进 s.proxies。
+
+    注册表优先于环境变量：本机注册表是 127.0.0.1:10808（用户实际用的），
+    而某些父进程会带一个无关的 HTTP_PROXY（例如 6930）——那个出口对
+    4khd 是广告壳，优先用它就永远抓不到。
+    """
+    # ① Windows 注册表
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                           r'Software\Microsoft\Windows\CurrentVersion\Internet Settings')
+        try:
+            enabled = winreg.QueryValueEx(k, 'ProxyEnable')[0]
+            server = winreg.QueryValueEx(k, 'ProxyServer')[0] or ''
+        finally:
+            winreg.CloseKey(k)
+        if enabled and server:
+            server = str(server).strip()
+            # 形如 http=127.0.0.1:10808;https=127.0.0.1:10808
+            if '=' in server:
+                parts = dict(p.split('=', 1) for p in server.split(';') if '=' in p)
+                srv = parts.get('https') or parts.get('http') or ''
+            else:
+                srv = server
+            if srv:
+                if '://' not in srv:
+                    srv = 'http://' + srv
+                return srv
+    except Exception:
+        pass
+    # ② 环境变量（Linux/macOS 或没设注册表时）
+    try:
+        import urllib.request as _ur
+        p = _ur.getproxies()
+        return p.get('https') or p.get('http') or ''
+    except Exception:
+        return ''
+
+
 class HttpSessions:
     """会话池：直连 / 系统代理 两条通道，自动择优并记住上次成功的那条。
 
@@ -614,6 +659,14 @@ class HttpSessions:
             if not use_env_proxy:
                 try:
                     s.proxies = {}
+                except Exception:
+                    pass
+            else:
+                # v4.1.3：curl_cffi 不认 trust_env 里的代理，必须显式设置
+                try:
+                    _px = system_proxy()
+                    if _px:
+                        s.proxies = {'http': _px, 'https': _px}
                 except Exception:
                     pass
             return s
@@ -881,6 +934,11 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
         pool_first = True
     elif prefer == 'direct':
         pool_first = False
+    elif prefer == 'system':
+        # v4.1.3：只用系统代理通道（注册表/环境变量里的代理）。
+        # 4khd 这类「按出口 IP 分流」的站，直连拿到的是广告跳转壳，
+        # 只有系统代理的出口才是真站 —— 必须能显式点名，不能靠失败回退。
+        pool_first = False
     hdrs = dict(BROWSER_HEADERS if headers is None else headers)
     if referer:
         hdrs.setdefault('Referer', referer)
@@ -902,6 +960,8 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
             return _pooled
 
     modes = HttpSessions.order() if allow_proxy_fallback else (False,)
+    if prefer == 'system':
+        modes = (True,)
     # 网络层异常：requests 与 curl_cffi 的都要接住，否则换通道的逻辑失效
     net_errs = [requests.exceptions.ProxyError, requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout, requests.exceptions.SSLError]
@@ -949,7 +1009,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v4.1.1'
+APP_VERSION = 'v4.2.4'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -1392,6 +1452,14 @@ class ScraplingGrabberGUI:
         self.is_running = False
         self.stop_flag = threading.Event()
         self.pause_flag = threading.Event()  # 暂停标志
+        # v4.2.1 任务队列：运行中也能继续往里排任务，前一个跑完自动接下一个。
+        # 只做「串行」不做并行 —— HttpSessions/限速器/日志/TaskTree/停止标志全是单例，
+        # 两个任务同时跑会互相覆盖（任务列表串行、日志混行、停止停不干净）。
+        self._job_queue = []          # [{'no','url','dir', ...参数快照}]
+        self._job_seq = 0             # 队列编号自增（删完重排也不用重复）
+        self._cur_job = None          # 正在跑的那一个（队列窗口里显示"运行中"）
+        self._stop_then_next = False  # 「跳过当前继续下一个」的一次性标记
+        self._queue_keep_log = False  # 队列接续时不清屏，保留上一轮日志
         self.cfg = load_config()
         # 「本次取页面」的临时结果（CDP 直读图片列表、页面里的 m3u8 流地址）走线程本地：
         # 全站模式是多线程并发抓帖的，用实例属性会被别的线程覆盖（v3.1.15 修串图）
@@ -4347,6 +4415,11 @@ class ScraplingGrabberGUI:
         self.adv_toggle_btn.pack(side='left', padx=(0, 8))
         self.start_btn = ttk.Button(url_frame, text='开始抓取', style='Accent.TButton', command=self._start_crawl)
         self.start_btn.pack(side='left')
+        # v4.2.1：排队 + 队列管理。运行中「开始抓取」是禁用的，排队按钮始终可点
+        self.enqueue_btn = ttk.Button(url_frame, text='排队+', width=6, command=self._enqueue_click)
+        self.enqueue_btn.pack(side='left', padx=(4, 0))
+        self.queue_btn = ttk.Button(url_frame, text='队列(0)', width=8, command=self._queue_window)
+        self.queue_btn.pack(side='left', padx=(4, 0))
         self._load_url_history()
 
 
@@ -4795,6 +4868,51 @@ class ScraplingGrabberGUI:
                 self.clipboard_clear()
                 self.clipboard_append(url)
                 self._log('已复制帖子链接: %s' % url)
+
+    def _post_dir(self, root, page_html, url, title, domain=''):
+        """v4.2.0：保存目录四层 —— <站名>/<模特名>/<合集>/<套图>
+
+            小黄书xChina\\朱可儿\\秀人网\\Vol.10934
+            小黄书xChina\\朱可儿\\街拍\\醉美龙亚湾 第六篇 绿色瑜伽裤
+
+        合集认不出来时该层留空，退化成三层（不会多出空目录名）。
+        取不到模特名时用「未识别模特」占位，保持层级不破坏结构（也好一眼看出来）。
+        """
+        import re as _re
+        parts = None
+        try:
+            if _site_rules is not None:
+                parts = _site_rules.save_subpath(page_html or '', url or '', title or '')
+        except Exception as _e:
+            try:
+                self._log('  目录规则解析失败（回落域名/标题）: %s' % str(_e)[:90])
+            except Exception:
+                pass
+        if not parts:
+            parts = [domain or 'unknown', '未识别模特', title or 'untitled']
+        parts = [p for p in parts if str(p or '').strip()]
+        out = []
+        for i, p in enumerate(parts):
+            try:
+                out.append(_site_rules.safe_dirname(p, fallback='未命名',
+                                                    limit=60 if i < 2 else (40 if i == 2 else 80)))
+            except Exception:
+                out.append((_re.sub(r'[\\/:*?"<>|]+', '_', str(p or ''))[:80] or '未命名'))
+        # v4.1.6：模特层归并——同一个人不同写法（`心上可` / `心上可Flora`）钉到同一目录，
+        # 否则同一个模特会在站点目录下并排长两个文件夹，图被拆成两半。
+        # v4.2.3：xchina 改成按「模特 ID」认人（同一人所有套图都挂同一个 /model/<id>），
+        # 标题显示名怎么变（朱可儿Flora / 心上可Flora / Barbie可儿）都落同一个目录。
+        if len(out) >= 2 and _site_rules is not None:
+            try:
+                out[1] = _site_rules.resolve_model_dir(
+                    root, out[0], out[1], log=self._log,
+                    page_html=page_html or '', url=url or '')
+            except Exception as _me:
+                try:
+                    self._log('  模特名归并失败（忽略）: %s' % str(_me)[:80])
+                except Exception:
+                    pass
+        return os.path.join(root, *out)
 
     def _get_progress_file(self, save_dir):
         """进度文件放在软件数据目录（保存目录外），清空保存目录不影响断点续传"""
@@ -7676,6 +7794,242 @@ class ScraplingGrabberGUI:
             return cleaned
         return url
 
+    # ===================== v4.2.1 任务队列（串行接续） =====================
+    # 用法：正在抓 A 的时候，把网址框改成 B → 点「排队+」→ A 跑完自动接着跑 B。
+    # 队列只存「参数快照」，轮到时先还原界面再调 _start_crawl，所以和手动点开始完全等价。
+    _JOB_VARS = (
+        ('grab_mode', 'grab_mode_var'),
+        ('post_range_start', 'post_range_start_var'),
+        ('post_range_end', 'post_range_end_var'),
+        ('threads', 'threads_var'),
+        ('timeout', 'timeout_var'),
+        ('min_size', 'min_size_var'),
+        ('render_mode', 'render_mode_var'),
+        ('web_page', 'web_page_var'),
+        ('page_range_start', 'page_range_start_var'),
+        ('page_range_end', 'page_range_end_var'),
+        ('post_page', 'post_page_var'),
+        ('post_page_max', 'post_page_max_var'),
+    )
+
+    def _job_snapshot(self, url, save_dir):
+        """把当前界面上的抓取参数打成快照（轮到时原样还原，避免用错参数）"""
+        job = {'url': url, 'dir': save_dir}
+        for key, attr in self._JOB_VARS:
+            var = getattr(self, attr, None)
+            if var is None:
+                continue
+            try:
+                job[key] = var.get()
+            except Exception:
+                pass
+        return job
+
+    def _apply_job(self, job):
+        """把队列里的参数还原到界面控件上"""
+        try:
+            self.url_var.set(job.get('url', ''))
+            self.dir_var.set(job.get('dir', ''))
+        except Exception:
+            pass
+        for key, attr in self._JOB_VARS:
+            if key not in job:
+                continue
+            var = getattr(self, attr, None)
+            if var is None:
+                continue
+            try:
+                var.set(job[key])
+            except Exception:
+                pass
+
+    def _update_queue_btn(self):
+        try:
+            self.queue_btn.config(text='队列(%d)' % len(self._job_queue))
+        except Exception:
+            pass
+
+    def _enqueue_click(self):
+        """「排队+」：把网址框里这个任务追加到队尾；当前空闲则立刻开跑"""
+        try:
+            url = self._clean_url(self.url_var.get())
+        except Exception:
+            url = (self.url_var.get() or '').strip()
+        save_dir = ''
+        try:
+            save_dir = self.dir_var.get().strip()
+        except Exception:
+            pass
+        if not url:
+            messagebox.showwarning('提示', '先把要抓的网址填进「网址」框，再点「排队+」')
+            return
+        if not save_dir:
+            messagebox.showwarning('提示', '请先选择保存目录')
+            return
+        # 同一个网址重复排队没意义（跑完增量扫描也是空转），问一句
+        dup = False
+        if self._cur_job and self._cur_job.get('url') == url:
+            dup = True
+        if any(j.get('url') == url for j in self._job_queue):
+            dup = True
+        if dup:
+            if not messagebox.askyesno('确认', '这个网址正在抓取或已在队列里。\n仍要再加一个吗？'):
+                return
+        job = self._job_snapshot(url, save_dir)
+        self._job_seq += 1
+        job['no'] = self._job_seq
+        self._job_queue.append(job)
+        self._update_queue_btn()
+        self._fill_queue_tree()
+        self._log('队列: 已加入 #%d  %s' % (job['no'], url[:80]))
+        self._log('队列: 当前排队 %d 个%s' % (
+            len(self._job_queue), '（当前任务跑完自动接着跑）' if self.is_running else '，马上开始'))
+        if not self.is_running:
+            self._run_next_job()
+
+    def _run_next_job(self):
+        """取队首开跑（只在空闲时调用）"""
+        if self.is_running:
+            return
+        if not self._job_queue:
+            self._update_queue_btn()
+            self._fill_queue_tree()
+            return
+        job = self._job_queue.pop(0)
+        self._cur_job = job
+        self._update_queue_btn()
+        self._apply_job(job)
+        self._queue_keep_log = True
+        self._fill_queue_tree()
+        self._log('队列: 开始 #%d，后面还排着 %d 个' % (job.get('no', 0), len(self._job_queue)))
+        self._start_crawl()
+
+    def _queue_window(self):
+        """队列管理小窗：看列表 / 删除 / 清空 / 跳过当前 / 立即开始"""
+        win = getattr(self, '_queue_win', None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                    self._fill_queue_tree()
+                    return
+            except Exception:
+                pass
+        win = tk.Toplevel(self.root)
+        self._queue_win = win
+        win.title('任务队列 - %s' % APP_NAME)
+        win.geometry('820x330')
+        try:
+            win.transient(self.root)
+        except Exception:
+            pass
+        tip = ttk.Label(win, text='运行中也可以继续「排队+」。队列按顺序串行执行，'
+                                  '点了「停止」不会自动接下一个（用「跳过当前」才会）。',
+                        style='Muted.TLabel')
+        tip.pack(fill='x', padx=8, pady=(8, 4))
+        body = ttk.Frame(win)
+        body.pack(fill='both', expand=True, padx=8)
+        cols = ('no', 'url', 'dir')
+        tv = ttk.Treeview(body, columns=cols, show='headings', height=8)
+        self._queue_tree = tv
+        tv.heading('no', text='顺序')
+        tv.heading('url', text='网址')
+        tv.heading('dir', text='保存目录')
+        tv.column('no', width=70, anchor='center', stretch=False)
+        tv.column('url', width=430, anchor='w')
+        tv.column('dir', width=250, anchor='w')
+        sb = ttk.Scrollbar(body, orient='vertical', command=tv.yview)
+        tv.configure(yscrollcommand=sb.set)
+        tv.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        row = ttk.Frame(win)
+        row.pack(fill='x', padx=8, pady=8)
+        ttk.Button(row, text='立即开始下一个', command=self._queue_start_now).pack(side='left')
+        ttk.Button(row, text='跳过当前', command=self._queue_skip_current).pack(side='left', padx=4)
+        ttk.Button(row, text='删除选中', command=self._queue_remove_sel).pack(side='left')
+        ttk.Button(row, text='清空队列', command=self._queue_clear).pack(side='left', padx=4)
+        ttk.Button(row, text='关闭', command=win.destroy).pack(side='right')
+        self._fill_queue_tree()
+
+    def _fill_queue_tree(self):
+        tv = getattr(self, '_queue_tree', None)
+        if tv is None:
+            return
+        try:
+            if not tv.winfo_exists():
+                return
+            for iid in tv.get_children():
+                tv.delete(iid)
+            if self._cur_job:
+                tv.insert('', 'end', values=('▶ 运行中',
+                                             self._cur_job.get('url', '')[:120],
+                                             self._cur_job.get('dir', '')))
+            for j in self._job_queue:
+                tv.insert('', 'end', values=('#%d' % j.get('no', 0),
+                                             j.get('url', '')[:120],
+                                             j.get('dir', '')))
+        except Exception:
+            pass
+
+    def _queue_remove_sel(self):
+        tv = getattr(self, '_queue_tree', None)
+        if tv is None:
+            return
+        drop = set()
+        for iid in tv.selection():
+            try:
+                txt = str(tv.set(iid, 'no'))
+            except Exception:
+                continue
+            if txt.startswith('#'):
+                try:
+                    drop.add(int(txt[1:]))
+                except Exception:
+                    pass
+        if not drop:
+            messagebox.showinfo('提示', '先在列表里选中要删除的排队任务（「运行中」那条删不掉）')
+            return
+        before = len(self._job_queue)
+        self._job_queue = [j for j in self._job_queue if j.get('no') not in drop]
+        self._log('队列: 删除 %d 个任务，剩余 %d 个' % (before - len(self._job_queue), len(self._job_queue)))
+        self._update_queue_btn()
+        self._fill_queue_tree()
+
+    def _queue_clear(self):
+        if not self._job_queue:
+            self._fill_queue_tree()
+            return
+        if not messagebox.askyesno('确认', '清空队列中 %d 个待执行任务？\n（正在跑的那个不受影响）' % len(self._job_queue)):
+            return
+        n = len(self._job_queue)
+        self._job_queue = []
+        self._log('队列: 已清空 %d 个待执行任务' % n)
+        self._update_queue_btn()
+        self._fill_queue_tree()
+
+    def _queue_start_now(self):
+        if self.is_running:
+            messagebox.showinfo('提示', '当前还有任务在跑。要换下一个，先点「跳过当前」。')
+            return
+        if not self._job_queue:
+            messagebox.showinfo('提示', '队列是空的')
+            return
+        self._run_next_job()
+
+    def _queue_skip_current(self):
+        """跳过正在跑的这个，直接接队首（中途抓了一半的图保留，增量下次会补）"""
+        if not self.is_running:
+            self._queue_start_now()
+            return
+        if not self._job_queue:
+            messagebox.showinfo('提示', '队列是空的，没有下一个可接')
+            return
+        self._stop_then_next = True
+        self._log('队列: 已请求跳过当前任务，停止后会立刻接下一个')
+        self._stop_crawl()
+
     def _start_crawl(self):
         """开始抓取"""
         # v3.1.53：把界面上「请求间隔」同步到限速器（Spinbox 直接输入不走 command 时也能生效）
@@ -7768,7 +8122,15 @@ class ScraplingGrabberGUI:
             self.stop_btn.config(state='normal')
             self.pause_flag.clear()  # 清除暂停标志
             self._show_run_bar(True)  # 运行控制行随抓取一起出现
-            self.log_text.delete('1.0', 'end')
+            if getattr(self, '_queue_keep_log', False):
+                # 队列接续：保留上一轮日志，只打一条分隔，方便回看每个任务跑成什么样
+                self._queue_keep_log = False
+                self._log('')
+                self._log('#' * 56)
+                self._log('# 队列接续：开始下一个任务（后面还排着 %d 个）' % len(self._job_queue))
+                self._log('#' * 56)
+            else:
+                self.log_text.delete('1.0', 'end')
             self._log('开始抓取...')
 
             thread = threading.Thread(target=self._crawl_worker, args=(url, save_dir), daemon=True)
@@ -7873,24 +8235,6 @@ class ScraplingGrabberGUI:
         """
         render_mode = self.render_mode_var.get()
         self._log('抓取模式: %s' % render_mode)
-        # ===== v4.1.1：WordPress 站详情页 301 死循环 → 改走 REST API =====
-        # xiaojiejie.me 用中文 slug 做 permalink，WP 的 redirect_canonical 会 301 到自己，
-        # 任何客户端（含浏览器）都拿不到详情页 HTML（实测 30 跳后报 TooManyRedirects）。
-        # REST API 是唯一出口：/wp-json/wp/v2/posts/<id> 的 content.rendered 就是整帖原图。
-        try:
-            if _site_rules is not None:
-                _api, _pid = _site_rules.wp_post_api(url)
-                if _api:
-                    _r = http_get(_api, headers=BROWSER_HEADERS, timeout=timeout, prefer='direct')
-                    _h = _site_rules.wp_post_html(_r.json(), url)
-                    if _h:
-                        from scrapling import Selector
-                        self._log('站点规则[xiaojiejie]: 详情页 301 死循环，已改走 REST API'
-                                  '（post %s，正文 %d 字节）' % (_pid, len(_h)))
-                        return _h, Selector(_h)
-        except Exception as _wp_e:
-            self._log('站点规则[xiaojiejie]: REST API 兜底失败（回退普通抓取）: %s'
-                      % str(_wp_e)[:90])
         html = ''
         if render_mode == '浏览器模式(CDP)':
             # CDP浏览器模式：连接调试浏览器（9222端口），自动启动，导航到URL后获取HTML
@@ -8488,7 +8832,24 @@ class ScraplingGrabberGUI:
         else:
             import requests
             import re
-            resp = http_get(url, headers=BROWSER_HEADERS, timeout=timeout, prefer='direct')
+            # v4.1.3：4khd 按出口 IP 分流 —— 直连/多数机场出口拿到的是
+            # ydf5yx.uuss.uk/4khd.php 那个 2.9KB 广告跳转壳（正文 0 张图），
+            # 只有系统代理的出口是 200/100KB 的真 WordPress 页。
+            # 这里显式点名系统代理通道，而不是等"直连失败"再回退（壳页是 200，不会触发回退）。
+            _pref_page = 'direct'
+            try:
+                _sk_page = _site_rules.site_of(url) if _site_rules is not None else None
+                if _sk_page == '4khd':
+                    _pref_page = 'system'
+                    self._log('站点规则[4khd]: 该站按出口 IP 分流，本次改走系统代理取页')
+                elif _sk_page == 'ehentai':
+                    # v4.2.3：e-hentai 直连在国内基本不通（CONNECT tunnel failed），
+                    # 必须走系统代理；没开代理会直接报错，日志里能看到原因
+                    _pref_page = 'system'
+                    self._log('站点规则[e-hentai]: 该站需代理访问，本次改走系统代理取页')
+            except Exception:
+                _pref_page = 'direct'
+            resp = http_get(url, headers=BROWSER_HEADERS, timeout=timeout, prefer=_pref_page)
             # 优先从HTML meta标签中提取编码
             html_content = resp.content
             detected_encoding = None
@@ -8532,7 +8893,16 @@ class ScraplingGrabberGUI:
             #   · 列表页判「到底」→ 整个列表停止翻页（96 套只收 69 套）
             #   · 相册页判 404 → 整条帖子跳过（《浴室》116P+4V 就这么没的）
             # 这里只做「更长的那个胜出」：真 404 页通常只有 1~2KB，真实页几十上百 KB。
-            if self._html_looks_invalid(html):
+            if _pref_page == 'system' and _site_rules is not None:
+                try:
+                    if _site_rules.site_of(url) == '4khd' and _site_rules.is_gateway_shell(html):
+                        self._log('站点规则[4khd]: 系统代理仍返回广告壳（%d 字节）'
+                                  '→ 检查系统代理是否开着（本机是 127.0.0.1:10808）'
+                                  % len(html or ''))
+                except Exception:
+                    pass
+            # 走系统代理的站点（4khd）不再拿出口池复核 —— 池子也是广告壳，白等一轮
+            if self._html_looks_invalid(html) and _pref_page != 'system':
                 _h2 = ''
                 try:
                     self._log('  直连拿到疑似无效页（%d 字节），换出口池复核...' % len(html or ''))
@@ -9622,8 +9992,7 @@ class ScraplingGrabberGUI:
             pass
 
         # 常见的下一页链接文本
-        next_texts = ['下一页', '下页', 'next', 'Next', '>', '»', '后一页', '后页',
-                      '下一頁', '下頁', '後頁', '后頁']   # 繁体站（wnacg 等）写「後頁」
+        next_texts = ['下一页', '下页', 'next', 'Next', '>', '»', '后一页', '后页']
 
         # 常见的分页URL模式
         page_patterns = [
@@ -9732,12 +10101,15 @@ class ScraplingGrabberGUI:
             # 原来只认 /N.html，xchina 新版是路径式，永远探不到 → 站内翻页形同关闭
             maxp = 0
             style = 'html'
+            cur_page = 1
             html0 = getattr(page, 'html_content', '') or ''
             try:
                 _b, _c, _mx = _site_rules.pager_state(html0, base_url)
                 if _mx >= 2 and _b:
                     maxp, cur_dir, style = _mx, _b, 'path'
-                    self._log('  分页探针: 本帖 %d 页（路径式 %s/N）' % (maxp, _b))
+                    cur_page = max(1, int(_c or 1))
+                    self._log('  分页探针: 本帖 %d 页（路径式 %s/N，当前第 %d 页）'
+                              % (maxp, _b, cur_page))
             except Exception:
                 pass
             if maxp < 2:
@@ -9764,13 +10136,15 @@ class ScraplingGrabberGUI:
                 return img_urls
 
             def _page_url(n):
-                """第 n 页的地址：路径式 <base>/n，旧站 <dir>n.html，站点专属 <base>_n.html"""
-                # v4.1.1：mfsft 这类 `<base>_<n>.html` 的分页交给站点规则拼
+                """第 n 页的地址：站点有专属拼法就先用它，再退路径式 <base>/n、旧站 <dir>n.html
+
+                lesmao 是 /thread-<tid>-<n>-1.html（页码在第三段），
+                通用拼法会拼成 /thread-<tid>/2 —— 站点直接 404。
+                """
                 try:
-                    if _site_rules is not None:
-                        _pu = _site_rules.page_url(cur_dir, n)
-                        if _pu:
-                            return '%s://%s%s' % (sp0.scheme, sp0.netloc, _pu)
+                    _sp = _site_rules.page_url(cur_dir, n) if _site_rules is not None else None
+                    if _sp:
+                        return urljoin('%s://%s' % (sp0.scheme, sp0.netloc), _sp)
                 except Exception:
                     pass
                 if style == 'path':
@@ -9789,11 +10163,15 @@ class ScraplingGrabberGUI:
             limit = station_page_cap(limit)
             real_pages = maxp
             maxp = min(maxp, max(limit, 2))
+            start_page = max(2, cur_page + 1)
+            if start_page > maxp:
+                return img_urls
             if maxp < real_pages:
                 self._log('  帖子翻页: 本帖共 %d 页，「最多页」限到 %d 页（第 %d 页起不抓）'
                           % (real_pages, maxp, maxp + 1))
             else:
-                self._log('  帖子翻页: 本帖共 %d 页，继续抓第 2-%d 页...' % (maxp, maxp))
+                self._log('  帖子翻页: 本帖共 %d 页，继续抓第 %d-%d 页...'
+                          % (maxp, start_page, maxp))
             # 本相册编号：后面每页都拿它校验，防止「翻出本相册」而抓到列表页/推荐位的图
             try:
                 _album0 = (_site_rules.album_info(html0, base_url) or {}).get('album') or ''
@@ -9804,7 +10182,7 @@ class ScraplingGrabberGUI:
             ordered = list(img_urls)      # 保留下载顺序（第 1 页在前，后续页按序追加）
             added_total = 0
             empty_rounds = 0
-            for n in range(2, maxp + 1):
+            for n in range(start_page, maxp + 1):
                 if self.stop_flag.is_set():
                     self._log('  已停止')
                     break
@@ -10377,6 +10755,7 @@ class ScraplingGrabberGUI:
         if _done_urls:
             self._log('增量追平已启用：库内已有 %d 个完成记录' % len(_done_urls))
         _stale_pages = 0     # 连续「整页都是已抓过」的页数
+        _stale_hint = False  # v4.2.2：已经提示过「不能判定追平、继续翻」这句话（只提示一次）
         _total_pages = 0     # 站点分页器给出的总页数（0 = 未探到）
         _full_list_switched = False   # v3.1.47：是否已从聚合主页切到全量列表
         _declared = 0                 # 页面自己声明的总数（「共 24 套」），只用于校验与日志
@@ -10564,8 +10943,17 @@ class ScraplingGrabberGUI:
                 except Exception:
                     pass
 
-            # ===== v3.1.44：增量追平即停 =====
-            # 一整页都是早就抓过的帖子 → 已经追到历史内容，再往后全是旧的，没必要翻
+            # ===== v3.1.44 增量追平即停（v4.2.2 收窄条件）=====
+            # 老逻辑：连续 2 页帖子全都抓过 → 认定「已追平最新」，直接停止翻页。
+            # 实测会误杀：库里的完成记录往往是零散攒的（本例 170 条散在 260 套里），
+            # 列表前两页恰好全抓过，可第 3~12 页还有一大堆没抓的 →
+            # 结果只收到 46 个、增量扫描 0 个待下载，看起来就是「跑了 1 秒、什么都没干」。
+            # 现在：只要还有「站点说后面还有东西」的硬证据，就不许提前停：
+            #   ① 分页器探到总页数（说明后面确实还有页）
+            #   ② 页面声明了总数且还没收够
+            # 两者都没有（站点既不给页数也不声明总数）才沿用「连续 2 页全旧 = 追平」。
+            _has_more_evidence = (_total_pages >= 2) or bool(
+                _declared and len(all_post_links) < _declared)
             if _done_urls and post_links:
                 _fresh = [x for x in post_links if x not in _done_urls]
                 if not _fresh:
@@ -10573,9 +10961,22 @@ class ScraplingGrabberGUI:
                     self._log('  第 %d 页 %d 个帖子全都抓过（连续 %d 页）'
                               % (page_num, len(post_links), _stale_pages))
                     if _stale_pages >= 2:
-                        self._log('连续 %d 页全是已抓过的帖子 → 已追平最新，停止翻页（第 %d 页）'
-                                  % (_stale_pages, page_num))
-                        break
+                        if _has_more_evidence and page_num < max_pages:
+                            if not _stale_hint:
+                                _stale_hint = True
+                                self._log('  ↑ 但站点声明共 %s 页 / %s 套，目前只收到 %d 套 → '
+                                          '不能判定「已追平」，继续翻到第 %d 页 '
+                                          '（只跳过抓过的，不会重下）'
+                                          % (_total_pages or '?', _declared or '?',
+                                             len(all_post_links), max_pages))
+                            _stale_pages = 0
+                        elif _has_more_evidence:
+                            # 已经在最后一页了，让下面的「找下一页」自然收尾（日志措辞才准）
+                            self._log('  已到站点最后一页（第 %d 页）' % page_num)
+                        else:
+                            self._log('连续 %d 页全是已抓过的帖子 → 已追平最新，停止翻页（第 %d 页）'
+                                      % (_stale_pages, page_num))
+                            break
                 else:
                     if _stale_pages:
                         self._log('  本页有 %d 个新帖子，追平计数归零' % len(_fresh))
@@ -10771,8 +11172,8 @@ class ScraplingGrabberGUI:
 
                 self._update_task(task_id, title=title)
 
-                # 创建保存目录
-                post_save_dir = os.path.join(save_dir, domain, title)
+                # 创建保存目录（v4.1.4：站名/模特名/套图 三层）
+                post_save_dir = self._post_dir(save_dir, post_html, post_url, title, domain)
                 os.makedirs(post_save_dir, exist_ok=True)
                 # 更新任务的保存目录（用于右键打开保存目录）
                 self._update_task(task_id, save_dir=post_save_dir)
@@ -11188,9 +11589,129 @@ class ScraplingGrabberGUI:
             lines.append('图片数未增加，可能需要登录/点击展开，或该页无法用当前方式获取')
         return '\n'.join(lines)
 
+    def _eh_collect(self, page_html, url, timeout=None):
+        """v4.2.3 e-hentai / exhentai：画廊页 → 逐张 image page → 图片直链
+
+        为什么不能走通用提取：画廊页的缩略图是 **CSS 雪碧图**
+        （`<div style="background:url(...) -200px 0 no-repeat">`），整页一个 `<img>` 都没有，
+        所以通用提取抓到 0 张 —— 表现就是「标题都抓到了、图 0/0、无图片(需复查)」。
+        真图在每张的 `/s/<key>/<gid>-<n>` 页里，只能逐页进。
+
+        请求数 = 列表页数 + 图片张数，全部走统一限速（页面 1.2 秒/次）。
+        一本 6 张的画廊约 7 个请求；300 张的约 6 分钟。
+        """
+        if timeout is None:
+            try:
+                timeout = self.timeout_var.get()
+            except Exception:
+                timeout = 20
+        info = _site_rules.eh_gallery_info(page_html, url)
+        base = info.get('norm') or url
+        total = int(info.get('total') or 0)
+        self._log('站点规则[e-hentai]: 画廊「%s」共 %s 张'
+                  % ((info.get('title') or '')[:50], total or '?'))
+
+        # 从收藏夹/种子入口进来时地址带 ?torrents=1，这种页面没有缩略图区 → 回规范地址
+        img_pages = _site_rules.eh_image_pages(page_html, base)
+        if not img_pages and base and base != url:
+            self._log('  [e-hentai] 当前地址没有缩略图区（种子页/带参数），改用 %s' % base)
+            try:
+                page_html, _pg = self._fetch_page(base, timeout, page_follow=False)
+                img_pages = _site_rules.eh_image_pages(page_html, base)
+            except Exception as e:
+                self._log('  [e-hentai] 规范地址取页失败: %s' % str(e)[:80])
+        if not img_pages:
+            self._log('  [e-hentai] 这一页没有找到任何图片页链接 → 可能是种子页/已删除/被限流')
+            return []
+
+        # 每页 20 张缩略图，按 Length 补抓后面的列表页
+        per = 20
+        pages = max(1, (total + per - 1) // per) if total else 1
+        for p in range(1, pages):
+            if self.stop_flag.is_set():
+                break
+            while self.pause_flag.is_set() and not self.stop_flag.is_set():
+                time.sleep(0.3)
+            pu = base + ('&' if '?' in base else '?') + 'p=%d' % p
+            try:
+                h2, _pg = self._fetch_page(pu, timeout, page_follow=False)
+            except Exception as e:
+                self._log('  [e-hentai] 第 %d 页列表失败: %s' % (p + 1, str(e)[:70]))
+                break
+            for x in _site_rules.eh_image_pages(h2, base):
+                if x not in img_pages:
+                    img_pages.append(x)
+            if (p + 1) % 10 == 0:
+                self._log('  [e-hentai] 已收 %d 个图片页（第 %d/%d 页）'
+                          % (len(img_pages), p + 1, pages))
+        self._log('  [e-hentai] 共 %d 个图片页，开始逐张解析（每张 1 次请求，请耐心等）'
+                  % len(img_pages))
+
+        out = []
+        bad = 0
+        for i, pu in enumerate(img_pages):
+            if self.stop_flag.is_set():
+                self._log('  [e-hentai] 已停止：解析到 %d/%d' % (len(out), len(img_pages)))
+                break
+            while self.pause_flag.is_set() and not self.stop_flag.is_set():
+                time.sleep(0.3)
+            h2 = None
+            for attempt in (1, 2):
+                try:
+                    h2, _pg = self._fetch_page(pu, timeout, page_follow=False)
+                    break
+                except Exception as e:
+                    if attempt == 2:
+                        bad += 1
+                        self._log('  [e-hentai] 第 %d/%d 张取页失败: %s'
+                                  % (i + 1, len(img_pages), str(e)[:60]))
+            if not h2:
+                continue
+            u, _fn = _site_rules.eh_image_url(h2, pu)
+            if u:
+                if u not in out:
+                    out.append(u)
+            else:
+                bad += 1
+            if (i + 1) % 20 == 0:
+                self._log('  [e-hentai] 已解析 %d/%d（成 %d 张）'
+                          % (i + 1, len(img_pages), len(out)))
+        self._log('站点规则[e-hentai]: 共 %d 张，解析成功 %d%s'
+                  % (len(img_pages), len(out), ('，失败 %d' % bad) if bad else ''))
+        if out:
+            self._log('  [e-hentai] 取的是页面显示图（hath.network 的 webp）；'
+                      '「Download original」原图要登录账号，未登录会被跳到登录页，所以没走那条')
+
+        # ===== 右栏「种子下载 (N)」=====
+        # 点开是 gallerytorrents.php?gid=<gid>&t=<token> 弹窗页，里面才有
+        # ehtracker.org/get/<gid>/<key>/<hash>.torrent（key 是每次现给的，不能自己拼）。
+        try:
+            tu = _site_rules.eh_torrent_page_url(info.get('gid'), info.get('token'),
+                                                 info.get('host') or 'e-hentai.org')
+            if tu:
+                th, _tp = self._fetch_page(tu, timeout, page_follow=False)
+                tlist = _site_rules.eh_torrents(th)
+                if tlist:
+                    for t in tlist:
+                        if t not in out:
+                            out.append(t)
+                    self._log('  [e-hentai] 顺带存下 %d 个种子（和图片放同一目录）' % len(tlist))
+                else:
+                    self._log('  [e-hentai] 这个画廊没有种子（弹窗页里没有 .torrent 链接）')
+        except Exception as _te:
+            self._log('  [e-hentai] 种子页取页失败（忽略，不影响抓图）: %s' % str(_te)[:70])
+        return out
+
     def _extract_images_from_page(self, page, url, html):
         """从页面提取图片链接"""
         import re
+        # ===== v4.2.3 e-hentai：图不在画廊页里，得进每张的 image page =====
+        if _site_rules is not None and html:
+            try:
+                if _site_rules.site_of(url) == 'ehentai':
+                    return self._eh_collect(html, url)
+            except Exception as _ehe:
+                self._log('站点规则[e-hentai] 失败: %s' % str(_ehe)[:120])
         img_urls = set()
         smart_filter = self.smart_filter_var.get()
         # 页面里的 HLS/DASH 播放列表单独收（m3u8 是"清单"不是文件，交给 _download_hls）
@@ -11364,9 +11885,11 @@ class ScraplingGrabberGUI:
                     except Exception:
                         pass
                     _info = _site_rules.album_info(html, url)
-                    # 命名推导只对 xchina 有效；lovecutes 这类站点每页原图都在 HTML 里，
-                    # 由下面的 strict_images 圈定，不参与「按 NNNN.jpg 推全量」
-                    if _info.get('photos') and (_info.get('site') or 'xchina') == 'xchina':
+                    _site_name = _site_rules.site_of(url)
+                    # 下面这段「剔除相关推荐/头像/已被原图覆盖的预览」是 xchina 专属判据
+                    # （upload.xchina01.com、/photos2/<hex>/、0001_600x0.webp）。
+                    # 其它站点套进来只会误伤：lesmao 的 1178/T/…_5760_8640.webp 就是全文正片。
+                    if _info.get('photos') and _site_name == 'xchina':
                         _before = len(img_urls)
                         for _u in _site_rules.expand_images(html, url, want_video=_want_v):
                             try_add(_site_rules.normalize_asset(_u))
@@ -11400,70 +11923,11 @@ class ScraplingGrabberGUI:
                                           % len(_drop))
                         self._log('站点规则[%s]: 相册 %s 共 %sP%s（编号 %s 位），'
                                   '页面只给了一部分，按命名规律补出 %d 个直链，最终 %d 张'
-                                  % (_site_rules.site_of(url) or 'xchina',
-                                     _info.get('album') or '?', _info.get('photos'),
+                                  % ('xchina', _info.get('album') or '?', _info.get('photos'),
                                      ('+%sV' % _info.get('videos')) if _info.get('videos') else '',
                                      _info.get('width') or '?', _added, len(img_urls)))
             except Exception as _sre:
                 self._log('站点规则补全失败（忽略，按页面结果继续）: %s' % str(_sre)[:100])
-
-        # ===== v4.1.0：正文图库圈定（lovecutes 这类「页脚塞满推荐位」的站）=====
-        # 实测 lovecutes 一条 192P 的帖子，第 1 页正文只有 10 张，
-        # 通用提取却给出 38 张 —— 多出来的是页脚推荐位的别人的 __cover.jpg。
-        # 站点规则能圈出正文段落时，以它为准（返回 None 表示本站不适用，保留通用结果）。
-        if _site_rules is not None and html:
-            try:
-                _strict = _site_rules.strict_images(html, url)
-                if _strict:
-                    _had = len(img_urls)
-                    img_urls = set(_strict)
-                    if _had > len(img_urls):
-                        self._log('站点规则[%s]: 只取正文图库 %d 张，剔除推荐位/占位图 %d 条'
-                                  % (_site_rules.site_of(url), len(img_urls),
-                                     _had - len(img_urls)))
-            except Exception as _se:
-                self._log('站点规则滤图失败（忽略，按通用结果继续）: %s' % str(_se)[:100])
-
-        # ===== v4.1.1：wnacg 相册页只有缩略图，原图要逐张进「看图页」取签名直链 =====
-        # 实测同一张图：相册页 //t4.qy0.ru/data/t/... 只有 9KB（缩略图），
-        # 看图页 <img id="picarea"> 的 //img5.qy0.ru/data/.../0001.webp?verify=... 才是 200~300KB 原图。
-        # verify 是按文件签名的，换文件名复用令牌必 403，所以只能一张一张打开看图页。
-        if _site_rules is not None and html:
-            try:
-                if _site_rules.site_of(url) == 'wnacg':
-                    _vps = _site_rules.view_pages(html, url)
-                    if _vps:
-                        _cap = 600
-                        _use = _vps[:_cap]
-                        if len(_vps) > _cap:
-                            self._log('站点规则[wnacg]: 本页看图页 %d 个，只取前 %d 张'
-                                      % (len(_vps), _cap))
-                        self._log('站点规则[wnacg]: 相册页只有缩略图，逐个打开 %d 个看图页取原图...'
-                                  % len(_use))
-
-                        def _one_view(_vp):
-                            try:
-                                _r = http_get(_vp, headers=BROWSER_HEADERS, timeout=25,
-                                              referer=url, prefer='direct')
-                                _hh = _r.content.decode('utf-8', 'replace')
-                                return _site_rules.full_from_view(_hh, _vp)
-                            except Exception:
-                                return ''
-
-                        _fulls = []
-                        with ThreadPoolExecutor(max_workers=6) as _ex:
-                            for _u in _ex.map(_one_view, _use):
-                                if _u and _u not in _fulls:
-                                    _fulls.append(_u)
-                        if _fulls:
-                            img_urls = set(_fulls)
-                            self._log('站点规则[wnacg]: 取到 %d 张原图（已替掉相册页缩略图）'
-                                      % len(_fulls))
-                        else:
-                            self._log('站点规则[wnacg]: 看图页一张都没解析出来，退回相册页缩略图')
-            except Exception as _we:
-                self._log('站点规则[wnacg] 原图展开失败（忽略，按相册页结果继续）: %s'
-                          % str(_we)[:100])
 
         # ===== v3.1.52：缩略图地址统一折算成原图直链，并去重 =====
         # 页面里同一张图常有两种地址（0020_600x0.webp 和 0020.jpg），不归一化就会把
@@ -11495,6 +11959,54 @@ class ScraplingGrabberGUI:
             img_urls = _norm
         except Exception as _ne:
             self._log('原图归一出错（忽略，按原列表继续）: %s' % str(_ne)[:80])
+
+        # ===== 站点专属「正文图圈定」（v4.1.2 lesmao）=====
+        # lesmao 帖子页除正文 10 张，还有站标 /logo.png 和列表封面
+        #   img.leisimao.me/500/H/<系列>/<套号>.webp（1178/T 才是正文），
+        # 通用提取会把它们一并收进来（10 张被数成 12 张），封面还白占下载线程。
+        try:
+            if _site_rules is not None and _site_rules.site_of(url) == 'lesmao':
+                _ls_imgs = _site_rules.strict_images(html, url)
+                if _ls_imgs:
+                    _before_ls = len(img_urls)
+                    img_urls = set(_ls_imgs)
+                    self._log('站点规则[lesmao]: 按正文图区圈定 %d 张（剔除站标/封面 %d 条）'
+                              % (len(img_urls), max(0, _before_ls - len(img_urls))))
+                _ls_info = _site_rules.album_info(html, url)
+                if _ls_info.get('photos'):
+                    self._log('站点规则[lesmao]: 页面声明共 %sP，免费可看 %sP（其余要赞助会员）'
+                              % (_ls_info.get('photos'), _ls_info.get('free') or '?'))
+                if not getattr(self, '_ls_size_hint', False):
+                    self._ls_size_hint = True
+                    try:
+                        _ms = int(self.min_size_var.get() or 0)
+                    except Exception:
+                        _ms = 0
+                    if _ms > 0:
+                        self._log('提示[lesmao]: 本站只发 1200×1800 一档图（单张 70~190KB），'
+                                  '没有更大的原图；「最小尺寸 %dKB」会把 70~99KB 的那半筛掉，'
+                                  '要收全请把它设成 0' % _ms)
+        except Exception as _lse:
+            self._log('站点规则[lesmao] 圈定失败（忽略）: %s' % str(_lse)[:90])
+
+        # ===== 站点专属「正文图圈定」（v4.1.3 4khd）=====
+        # 4khd 详情页正文（div.entry-content）末尾还塞了 9 张 w1090-h1500-p-k-no-rw
+        # 的「相关推荐」，通用提取会把 18 张数成 27 张、还会把别人的套图下进来。
+        # 这里只认带 -001 编号的 i0.wp.com 图。
+        try:
+            if _site_rules is not None and _site_rules.site_of(url) == '4khd':
+                _4k_imgs = _site_rules.strict_images(html, url)
+                if _4k_imgs:
+                    _before_4k = len(img_urls)
+                    img_urls = list(dict.fromkeys(_4k_imgs))
+                    self._log('站点规则[4khd]: 按正文图区圈定 %d 张（剔除推荐位/站标 %d 条）'
+                              % (len(img_urls), max(0, _before_4k - len(img_urls))))
+                _4k_info = _site_rules.album_info(html, url)
+                if _4k_info.get('photos'):
+                    self._log('站点规则[4khd]: 页面声明 %sP（标题里的 photos 数），本次收 %d 张'
+                              % (_4k_info.get('photos'), len(img_urls)))
+        except Exception as _4ke:
+            self._log('站点规则[4khd] 圈定失败（忽略）: %s' % str(_4ke)[:90])
 
         # 调试日志：输出提取到的图片数量
         self._log('图片提取: 共提取到 %d 张图片' % len(img_urls))
@@ -11603,6 +12115,29 @@ class ScraplingGrabberGUI:
                 return False
             return True
         img_urls = [u for u in img_urls if _looks_like_img(u)]
+
+        # ===== v4.2.4：种子/附件（.torrent）单独落盘 =====
+        # e-hentai 的种子会混在图片列表里返回（`ehtracker.org/get/.../xxx.torrent`），
+        # 但图片通道会按「不是图片 / 过小」把它删掉，所以这里先摘出来直接写文件。
+        _att_urls = [u for u in img_urls
+                     if u.lower().split('?')[0].split('#')[0].endswith(('.torrent',))]
+        if _att_urls:
+            img_urls = [u for u in img_urls if u not in _att_urls]
+            try:
+                os.makedirs(save_dir, exist_ok=True)
+            except Exception:
+                pass
+            for _au in _att_urls:
+                try:
+                    _resp = http_get(_au, headers=BROWSER_HEADERS, timeout=30,
+                                     referer=referer or '', prefer='system')
+                    _fn = _au.split('?')[0].rsplit('/', 1)[-1] or 'gallery.torrent'
+                    _fp = os.path.join(save_dir, _fn)
+                    with open(_fp, 'wb') as _f:
+                        _f.write(_resp.content)
+                    self._log('种子: 已保存 %s（%d 字节）' % (_fn, len(_resp.content)))
+                except Exception as _ae:
+                    self._log('种子: 下载失败 %s → %s' % (_au[:70], str(_ae)[:70]))
         # ===== v3.1.43：URL 级黑名单 —— 在发请求之前就移除，这些图不会再消耗流量 =====
         pre_skipped = 0
         try:
@@ -12206,7 +12741,7 @@ class ScraplingGrabberGUI:
             self._live_status(status='跳过(拦截)')
             return
 
-        save_dir = os.path.join(save_dir, domain, title)
+        save_dir = self._post_dir(save_dir, html, url, title, domain)
         os.makedirs(save_dir, exist_ok=True)
         self._log('保存到: %s' % save_dir)
         # 更新任务的保存目录（顺便把标题显示成人能看懂的名字，而不是一串 URL）
@@ -12303,6 +12838,31 @@ class ScraplingGrabberGUI:
             if self.ai_ok or (self.ai_proc and self.ai_proc.poll() is None):
                 self._stop_ai_server()
                 self._log('AI服务: 已自动停止（抓取完成，释放显存）')
+        # ===== v4.2.1 队列接续：本轮结束，看队列里还有没有活 =====
+        self._cur_job = None
+        try:
+            self._update_queue_btn()
+            self._fill_queue_tree()
+        except Exception:
+            pass
+        go_next = False
+        if self._job_queue:
+            if not self.stop_flag.is_set():
+                go_next = True          # 正常跑完 → 自动接下一个
+            elif self._stop_then_next:
+                self._stop_then_next = False
+                go_next = True          # 用户点了「跳过当前」→ 也接下一个
+        else:
+            self._stop_then_next = False
+        if go_next:
+            self._log('队列: 还剩 %d 个任务，2 秒后自动接续' % len(self._job_queue))
+            try:
+                self.root.after(2000, self._run_next_job)
+            except Exception:
+                pass
+        elif self._job_queue and self.stop_flag.is_set():
+            self._log('队列: 已停止，剩余 %d 个任务未执行'
+                      '（点「队列」→「立即开始下一个」可继续）' % len(self._job_queue))
 
 
 def _make_root():
