@@ -1213,8 +1213,8 @@ def _xc_title_split(t):
         head = s[:mb.start()].strip(' -–—_·:：')
         book = mb.group(1).strip()
         if head and len(head) <= 30 and re.search(r'[\u4e00-\u9fffA-Za-z]', head):
-            return clean_model(head), book or _XC_ALBUM_FALLBACK
-        return '', book or _XC_ALBUM_FALLBACK
+            return clean_model(head), book
+        return '', book
     # 2) 无《》→ 剥掉尾部括号（杂志名/期号冗余）
     base = re.sub(r'\s*[（(][^（()）]{0,30}[)）]\s*$', '', s).strip()
     paren = s[len(base):].strip(' （）()')
@@ -1240,8 +1240,8 @@ def _xc_title_split(t):
         hit = sum(1 for ch in core if ch in head)
         noise = bool(core) and hit * 2 >= len(core)
         if not noise:
-            return clean_model(head), clean_title(paren) or _XC_ALBUM_FALLBACK
-    return clean_model(head), _XC_ALBUM_FALLBACK
+            return clean_model(head), clean_title(paren)
+    return clean_model(head), ''
 
 
 def _norm_vol(v):
@@ -1259,7 +1259,30 @@ def _join_album_vol(album, vol):
     return '%s Vol.%s' % (album, vol)
 
 
-_XC_ALBUM_FALLBACK = '正片'
+def _xc_fallback_album(url, title='', model=''):
+    """书名层兜底：**必须唯一**，绝不能是固定串
+
+    v4.2.6 第一版这里返回常量 `正片`，结果同一个模特同一个分类下的多本套图
+    又全撞进 `模特/分类/正片` —— 和原来的 `全部` 是同一个病，只是换了个名字。
+    实测重下后现场长出 117 个 `正片` 目录。
+
+    正确做法：拿标题本身当书名（它天然唯一），剥掉期号括号和尾部
+    `- 分类` 段，其余原样保留；连标题都没有才退回 photo id。
+    """
+    t = clean_title(title, url) or ''
+    t = _RE_VOL_PAREN.sub('', t).strip(' -–—_')
+    # 尾部括号里的杂志名/期号冗余（`周刊大衆 2023.3.6（週刊大衆）`）
+    t = re.sub(r'\s*[（(][^（()）]{0,30}[)）]\s*$', '', t).strip(' -–—_')
+    seg = re.split(r'\s+[-–—]\s+', t)
+    if len(seg) >= 2 and len(seg[-1]) <= 16:
+        t = ' - '.join(seg[:-1])
+    t = t.strip(' -–—_·:：')
+    if t:
+        return t
+    m = re.search(r'/(?:photo|photos)/([0-9a-fA-F]{6,})', url or '')
+    if m:
+        return m.group(1)[:8]
+    return 'untitled' 
 
 
 def _xc_crumb_items(h):
@@ -1468,13 +1491,18 @@ def set_title(title, url='', model='', page_html=''):
     """第三层目录名：优先「系列名 + 期号」，否则用清理后的整条标题"""
     t = clean_title(title, url)
     if not t:
-        return 'untitled'
+        # 列表页没给标题时，详情页的 h1 就是书名（JSON-LD 页面常走这条）
+        mh = _RE_XC_H1.search(page_html or '')
+        if mh:
+            t = clean_title(_html.unescape(_RE_TAG_STRIP.sub(' ', mh.group(1))), url)
+    if not t:
+        return _xc_fallback_album(url, title, model)
     if model and (t == model or re.sub(r'^(?:模特|Model)\s*[:：]\s*', '', t) == model):
-        return _XC_ALBUM_FALLBACK
+        return _xc_fallback_album(url, title, model)
     if site_of(url) == 'xchina':
         # 合集名 + 期号：`私购流出 Vol.08996` / `秀人网`
         _, series, vol, album = _xc_meta(page_html, url, title)
-        if album and album != _XC_ALBUM_FALLBACK:
+        if album:
             # 街拍类合集 / 书名号内的套图名
             return _join_album_vol(album, vol)
         if vol:
@@ -1516,7 +1544,7 @@ def set_title(title, url='', model='', page_html=''):
                 t = t[len(cand):].lstrip(' -–—_·:：')
                 break
         if not t.strip():
-            return _XC_ALBUM_FALLBACK
+            return _xc_fallback_album(url, title, model)
     # xchina 把 photo-series 分类挂在标题最后：`SM白い縄 - 书籍扫描`
     seg = re.split(r'\s+[-–—]\s+', t)
     if len(seg) >= 2 and len(seg[-1]) <= 16:
@@ -1561,9 +1589,9 @@ def save_subpath(page_html, url, title=''):
             _tm, _tb = _xc_title_split(clean_title(title, url))
             if _tm and model == _NO_MODEL_DIR:
                 model = _tm
-            if _tb and _tb != _XC_ALBUM_FALLBACK:
+            if _tb:
                 album = _tb
-        if album and album != _XC_ALBUM_FALLBACK:
+        if album:
             # 街拍类：面包屑末项就是套图标题
             name = _join_album_vol(album, vol)
         elif vol:
@@ -1571,9 +1599,10 @@ def save_subpath(page_html, url, title=''):
         elif album:
             name = album
         else:
-            # v4.2.6：第三层**再也不许退化成「全部」** —— 同名套图全撞进一个目录的根源。
-            # 拿不到书名就用「正片」，至少每个套图一个独立目录。
-            name = third if third not in (series, model, '') else _XC_ALBUM_FALLBACK
+            # v4.2.6：第三层**再也不许退化成「全部」/「正片」** —— 固定串会让同模特
+            # 同分类的多本套图互相覆盖（img_001.jpg 从 1 重新编号）。兜底必须是唯一的：
+            # 用标题本身（天然唯一），剥不干净就交给 _xc_fallback_album 统一清洗。
+            name = _xc_fallback_album(url, title, model)
         return [site, model, series, name]
 
     # 其他站：`XiuRen 秀人 Vol.n560 鱼子酱…` 这类能拆就拆成「合集 + 套图」

@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
-"""清理 v4.2.6 之前的错层目录（`全部` / `全部套图` / 空壳）
+"""清理 v4.2.6 之前的错层目录（`全部` / `全部套图` / `正片` / 空壳）
 
 为什么必须删而不是改名：
-    第三层退化成「全部」时，同一模特同一分类下的**多本套图共用一套 img_001.jpg…**
-    文件名，后下的直接覆盖前面的 —— 目录里剩下的是混装+丢图，改个名也救不回来。
-    只能删了重下（v4.2.6 起目录规则已修正，重下会落到 模特/分类/书名）。
+    第三层退化成「全部」或「正片」时，同一模特同一分类下的**多本套图共用一套
+    img_001.jpg…** 文件名，后下的直接覆盖前面的 —— 目录里剩下的是混装+丢图，
+    改个名也救不回来。只能删了重下（v4.2.6 起目录规则已修正，重下会落到
+    模特/分类/书名）。
 
 用法：
     python _tool_purge_bad_dirs.py                # 只预览
@@ -20,7 +21,7 @@ from ctypes import wintypes
 if hasattr(sys.stdout, 'buffer'):
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding='utf-8', errors='replace')
 
-BAD_NAMES = {'全部', '全部套图', 'untitled'}
+BAD_NAMES = {'全部', '全部套图', 'untitled', '正片'}
 DEFAULT_ROOT = r'L:\工作流\小工具\TU'
 
 
