@@ -63,37 +63,38 @@ def to_recycle(paths):
     return []
 
 
+def _count_files(p):
+    n = 0
+    for _r, _d, fs in os.walk(p):
+        n += len(fs)
+    return n
+
+
 def scan(root):
-    """返回 (待删目录列表, 说明)"""
+    """返回 (待删目录列表, 说明)
+
+    v4.2.7：改成全深度 walk。原来只看到第 3/4 层，漏了两类现场：
+      * 五层倒置残留 `三上悠亚/Glamorous Nude/Graphis/全部`（「全部」在第 5 层）
+      * 同名套层   `小薯条nienie/私购流出/私购流出`
+    判据：目录名 ∈ BAD_NAMES，或目录名 == 父目录名（同名套层）。
+    命中即整棵删除并剪枝，避免子目录被重复计入。
+    """
     hits, notes = [], []
     if not os.path.isdir(root):
         return hits, ['根目录不存在: %s' % root]
-    for site in sorted(os.listdir(root)):
-        sp = os.path.join(root, site)
-        if not os.path.isdir(sp):
-            continue
-        for model in sorted(os.listdir(sp)):
-            mp = os.path.join(sp, model)
-            if not os.path.isdir(mp):
-                continue
-            for third in sorted(os.listdir(mp)):
-                tp = os.path.join(mp, third)
-                if not os.path.isdir(tp):
-                    continue
-                if third in BAD_NAMES:
-                    n = len([f for f in os.listdir(tp) if os.path.isfile(os.path.join(tp, f))])
-                    hits.append(tp)
-                    notes.append('%s  (%d 个文件)' % (os.path.join(site, model, third), n))
-                else:
-                    # 分类层下的空壳
-                    for fourth in sorted(os.listdir(tp)):
-                        dp = os.path.join(tp, fourth)
-                        if os.path.isdir(dp) and fourth in BAD_NAMES:
-                            n = len([f for f in os.listdir(dp)
-                                     if os.path.isfile(os.path.join(dp, f))])
-                            hits.append(dp)
-                            notes.append('%s  (%d 个文件)'
-                                         % (os.path.join(site, model, third, fourth), n))
+    for cur, dirs, _files in os.walk(root):
+        keep = []
+        for d in dirs:
+            dp = os.path.join(cur, d)
+            parent = os.path.basename(cur)
+            if d in BAD_NAMES or (parent and d == parent):
+                hits.append(dp)
+                rel = os.path.relpath(dp, root)
+                why = '固定串' if d in BAD_NAMES else '同名套层'
+                notes.append('%-52s (%d 个文件, %s)' % (rel, _count_files(dp), why))
+            else:
+                keep.append(d)
+        dirs[:] = keep
     return hits, notes
 
 

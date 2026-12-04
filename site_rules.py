@@ -1259,6 +1259,38 @@ def _join_album_vol(album, vol):
     return '%s Vol.%s' % (album, vol)
 
 
+def _xc_guard_name(name, model, series, url='', title='', vol=''):
+    """末层目录名防撞：不许等于模特层或分类层
+
+    实测 `小薯条nienie《私购流出》（Vol. 8181）` 这类帖：面包屑第 4 段（分类）是
+    「私购流出」，标题书名号里也是「私购流出」，于是拼出
+    `小薯条nienie/私购流出/私购流出` —— 分类名被当成了套图名，套了两层。
+    危害和「全部」一样：该分类下多本同龄套图书共用 img_001.jpg 互相覆盖。
+
+    防撞顺序：期号 → 标题剥出的书名 → photo id 后缀（保证唯一）。
+    """
+    def _n(x):
+        return re.sub(r'[\s\-–—_·:：]+', '', str(x or '')).lower()
+
+    n = (name or '').strip()
+    if not n:
+        return n
+    clash = {_n(series), _n(model)} - {''}
+    if _n(n) not in clash:
+        return n
+    if vol:
+        cand = _join_album_vol(n, vol)
+        if _n(cand) not in clash:
+            return cand
+    body = _xc_title_body(clean_title(title, url), series, model)
+    if body and _n(body) not in clash:
+        return _join_album_vol(body, vol) if vol else body
+    m = re.search(r'/(?:photo|photos)/(?:id-)?([0-9a-fA-F]{6,})', url or '')
+    if m:
+        return '%s_%s' % (n, m.group(1)[:6])
+    return n
+
+
 def _xc_fallback_album(url, title='', model=''):
     """书名层兜底：**必须唯一**，绝不能是固定串
 
@@ -1603,6 +1635,7 @@ def save_subpath(page_html, url, title=''):
             # 同分类的多本套图互相覆盖（img_001.jpg 从 1 重新编号）。兜底必须是唯一的：
             # 用标题本身（天然唯一），剥不干净就交给 _xc_fallback_album 统一清洗。
             name = _xc_fallback_album(url, title, model)
+        name = _xc_guard_name(name, model, series, url, title, vol)
         return [site, model, series, name]
 
     # 其他站：`XiuRen 秀人 Vol.n560 鱼子酱…` 这类能拆就拆成「合集 + 套图」
