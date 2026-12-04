@@ -66,8 +66,14 @@ def scan_bad(limit=0):
                 parts = rel.split(os.sep)
                 model = parts[0] if len(parts) > 1 else ''
                 cat = parts[1] if len(parts) > 2 else (parts[1] if len(parts) == 2 else '')
+                # v4.2.7c 防呆：标准是 模特/分类/书名 三层。
+                # 四层以上（如 模特/书名/分类/全部）是旧版「书名与分类倒置」残留，
+                # parts[1] 其实是书名、parts[2] 才是分类。绝不能按文件数联网匹配
+                # —— 实测三个不同套图都 200 文件，一起撞到同一个 photo id，全被
+                # 改成「&户田真琴」。这类只能本地交换或留给重下，不参与自动改名。
+                depth = len(parts)
                 out.append({'path': dp, 'rel': rel, 'model': model, 'cat': cat,
-                            'files': files_of(dp)})
+                            'files': files_of(dp), 'depth': depth})
             else:
                 keep.append(d)
         dirs[:] = keep
@@ -207,6 +213,14 @@ def main():
             plan.append(dict(item, new=None, how='empty', conf='-'))
             print('   -> 空目录，跳过')
             continue
+        # v4.2.7c：深度 > 3 的一律不联网匹配（详见 scan_bad 注释）。
+        # 这类是「模特/书名/分类/全部」的倒置残留，按文件数猜书名会张冠李戴。
+        if item.get('depth', 3) > 3:
+            plan.append(dict(item, new=None, how='inverted', conf='-'))
+            print('   -> 五层倒置残留，跳过（需重下或人工交换，不自动改名）')
+            continue
+        # v4.2.7c：同一 photo id 被多个目录匹配 = 猜错了，全部作废。
+        # 实测三个不同套图都 200 文件，一起撞到 6518b0398d9c6，全写成「&户田真琴」。
         if model not in cache:
             cache[model] = search_all(sess, model)
         cands = cache[model]
@@ -237,6 +251,18 @@ def main():
                                             os.path.relpath(newpath, ROOT)))
         plan.append(dict(item, new=newpath, how='auto', conf=conf, pid=pid,
                          title=title, np=np_, nv=nv))
+
+    # v4.2.7c：同一个 photo id 撞到多个目录 → 这些匹配全是猜的，作废。
+    # 一本套图只可能对应一个目录；撞车说明「文件数相等」这个判据不够唯一。
+    from collections import Counter
+    pidcnt = Counter(p['pid'] for p in plan if p.get('pid'))
+    for p in plan:
+        if p.get('pid') and pidcnt[p['pid']] > 1:
+            print('   撤销误配: %-40s (pid %s 被 %d 处共用)'
+                  % (p['rel'][:40], p['pid'], pidcnt[p['pid']]))
+            p['new'] = None
+            p['how'] = 'dup_pid'
+            p['conf'] = '-'
 
     ok = [p for p in plan if p.get('new')]
     print('\n=== 汇总 ===')
