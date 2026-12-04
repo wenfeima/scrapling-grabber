@@ -43,25 +43,22 @@ def pick_python():
 
 
 def run(*extra):
+    # 父进程和子进程必须是同一套编码，否则谁跟控制台代码页对上谁正常、另一个整屏乱码。
+    # bat 已经 chcp 65001，这里父子统一钉 UTF-8。
+    env = dict(os.environ)
+    env['PYTHONIOENCODING'] = 'utf-8:replace'
+    env['PYTHONUTF8'] = '1'
     cmd = [pick_python(), TOOL, '--root', ROOT] + list(extra)
-    return subprocess.call(cmd, cwd=HERE)
+    return subprocess.call(cmd, cwd=HERE, env=env)
 
 
 def _fix_console_encoding():
-    """Windows 控制台下 sys.stdout 走 WriteConsoleW（直接写 UTF-16），中文本来就正常，
-    **绝对不要**设 PYTHONIOENCODING 或 reconfigure 成 GBK —— 那会让 TextIOWrapper 先把
-    汉字编成 GBK 字节，再被 ConsoleIO 当 UTF-8 解码，反而整屏乱码。
-    只有输出被重定向（管道/文件/日志）时才需要显式钉 UTF-8。"""
+    """bat 里 chcp 65001 把控制台切成 UTF-8，Python 3.15 默认也是 UTF-8，
+    这里把两个流显式钉死（重定向到管道/文件时同样成立），保证中文不乱码。"""
     if os.name != 'nt':
         return
-    try:
-        redirected = not sys.stdout.isatty()
-    except Exception:
-        redirected = True
-    if not redirected:
-        os.environ.pop('PYTHONIOENCODING', None)
-        return
     os.environ['PYTHONIOENCODING'] = 'utf-8:replace'
+    os.environ['PYTHONUTF8'] = '1'
     for stream in (sys.stdout, sys.stderr):
         try:
             stream.reconfigure(encoding='utf-8', errors='replace', line_buffering=True)
@@ -87,28 +84,33 @@ def main():
         print('找不到工具本体: %s' % TOOL)
         return 1
 
-    rc = run()
+    rc = run('--unify-sites')     # 预览：结构体检 + 同站归并计划 + 同模特合并计划
     print()
     print('-' * 58)
     if rc != 0:
         print('预览执行失败，退出码 %s，未做任何修改。' % rc)
         return rc
     print('以上只是预览，没有动任何文件。')
+    print('  Y = 只合并同模特的多个写法')
+    print('  U = 连同一站的多个目录一起归并（xchina.com 挂到 小黄书xChina 下）')
     try:
-        ans = input('确认执行合并？输入 Y 回车执行，直接回车退出: ').strip()
+        ans = input('选 Y / U，直接回车退出: ').strip().lower()
     except (EOFError, KeyboardInterrupt):
         ans = ''
-    if ans.lower() != 'y':
+    if ans not in ('y', 'u'):
         print('已取消，未做任何修改。')
         return 0
 
     print()
-    rc = run('--apply')
+    if ans == 'u':
+        rc = run('--unify-sites', '--apply')
+    else:
+        rc = run('--apply')
     print()
     if rc == 0:
-        print('合并完成。')
+        print('完成。')
     else:
-        print('合并过程出现问题，退出码 %s，请把上面的输出发我。' % rc)
+        print('执行过程出现问题，退出码 %s，请把上面的输出发我。' % rc)
     return rc
 
 

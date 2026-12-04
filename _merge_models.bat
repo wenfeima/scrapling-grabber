@@ -1,4 +1,5 @@
 @echo off
+chcp 65001 >nul 2>nul
 setlocal
 cd /d "%~dp0"
 set "PY="
@@ -12,12 +13,12 @@ call :try "%~dp0_build_env315b\Scripts\python.exe"
 if defined PY goto :run
 where python >nul 2>nul
 if errorlevel 1 goto :nopy
-set "PY=python"
 python -c "import sys" >nul 2>nul
 if errorlevel 1 goto :nopy
+set "PY=python"
 
 :run
-echo 使用解释器: %PY%
+echo Using python: %PY%
 echo.
 %PY% "%~dp0_merge_run.py"
 echo.
@@ -34,9 +35,9 @@ goto :eof
 
 :nopy
 echo.
-echo [错误] 没找到可用的 Python 3。
-echo 这台机器上请先装 Python 3.8+（勾选 Add to PATH），再双击本文件。
-echo 随包的 _build_env315b 只能在创建它的那台机器上用，换了电脑就失效。
+echo [ERROR] No usable Python 3 found on this machine.
+echo Install Python 3.8+ (check "Add to PATH"), then double-click this file again.
+echo The bundled _build_env315b only works on the machine that created it.
 echo.
 pause
 exit /b 1
