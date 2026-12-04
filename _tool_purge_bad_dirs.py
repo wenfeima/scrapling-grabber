@@ -13,6 +13,7 @@
     python _tool_purge_bad_dirs.py --apply --root "D:/tu"
 """
 import os
+import re
 import sys
 import io
 import ctypes
@@ -70,49 +71,101 @@ def _count_files(p):
     return n
 
 
+def _miss_count(p):
+    """返回 (文件数, 最大编号, 缺号数, 是否含无关文件)
+
+    混装判据：多本套图落进同一目录时，后下的短本从 001 重新编号覆盖前面的，
+    目录里就会出现「最大编号 > 文件数」的缺号。缺号=图已被覆盖丢失。
+    """
+    n = 0
+    other = 0
+    idx = set()
+    maxi = 0
+    for _r, _d, fs in os.walk(p):
+        for f in fs:
+            n += 1
+            m = re.search(r'(\d+)', f)
+            if m:
+                v = int(m.group(1))
+                idx.add(v)
+                if v > maxi:
+                    maxi = v
+            else:
+                other += 1
+    return n, maxi, max(maxi - len(idx), 0), other
+
+
 def scan(root):
-    """返回 (待删目录列表, 说明)
+    """返回 (待删目录列表, 说明, 分类标记)
 
     v4.2.7：改成全深度 walk。原来只看到第 3/4 层，漏了两类现场：
       * 五层倒置残留 `三上悠亚/Glamorous Nude/Graphis/全部`（「全部」在第 5 层）
       * 同名套层   `小薯条nienie/私购流出/私购流出`
     判据：目录名 ∈ BAD_NAMES，或目录名 == 父目录名（同名套层）。
     命中即整棵删除并剪枝，避免子目录被重复计入。
+
+    v4.2.7b：每条再算一次「编号缺号」，区分三种性质完全不同的问题：
+      * miss == 0        → 编号连续，单本套图完整，**只是目录名难看，删了纯亏**
+      * 1 <= miss <= 3   → 多半是个别图 404/下载失败，**不是混装**，补一遍即可
+      * miss >  3        → 疑混装覆盖，图大概率已丢，只能删了重下
     """
-    hits, notes = [], []
+    hits, notes, kinds = [], [], []
     if not os.path.isdir(root):
-        return hits, ['根目录不存在: %s' % root]
+        return hits, ['根目录不存在: %s' % root], kinds
     for cur, dirs, _files in os.walk(root):
         keep = []
         for d in dirs:
             dp = os.path.join(cur, d)
             parent = os.path.basename(cur)
             if d in BAD_NAMES or (parent and d == parent):
-                hits.append(dp)
                 rel = os.path.relpath(dp, root)
-                why = '固定串' if d in BAD_NAMES else '同名套层'
-                notes.append('%-52s (%d 个文件, %s)' % (rel, _count_files(dp), why))
+                n, maxi, miss, other = _miss_count(dp)
+                if n == 0:
+                    kind, tag = 'empty', '空壳'
+                elif miss == 0:
+                    kind, tag = 'intact', '编号连续(单本完整)'
+                elif miss <= 3:
+                    kind, tag = 'sparse', '个别图缺失 最大%05d/实有%05d 缺%d' % (maxi, n, miss)
+                else:
+                    kind, tag = 'mixed', '疑混装覆盖 最大%05d/实有%05d 缺%d' % (maxi, n, miss)
+                hits.append(dp)
+                kinds.append(kind)
+                notes.append('%-50s (%d 个文件, %s)' % (rel, n, tag))
             else:
                 keep.append(d)
         dirs[:] = keep
-    return hits, notes
+    return hits, notes, kinds
 
 
 def main():
     args = [a for a in sys.argv[1:]]
     apply = '--apply' in args
+    only_mixed = '--only-mixed' in args
     root = DEFAULT_ROOT
     if '--root' in args:
         i = args.index('--root')
         if i + 1 < len(args):
             root = args[i + 1]
     print('扫描根目录: %s' % root)
-    hits, notes = scan(root)
-    print('发现 %d 个错层目录:' % len(hits))
+    hits, notes, kinds = scan(root)
+    if only_mixed:
+        keep = [(h, n, k) for h, n, k in zip(hits, notes, kinds) if k == 'mixed']
+        hits = [h for h, _n, _k in keep]
+        notes = [n for _h, n, _k in keep]
+        kinds = [k for _h, _n, k in keep]
+    n_empty = kinds.count('empty')
+    n_mixed = kinds.count('mixed')
+    n_sparse = kinds.count('sparse')
+    n_intact = kinds.count('intact')
+    print('发现 %d 个可疑目录（空壳 %d / 疑混装覆盖 %d / 个别图缺失 %d / 编号连续 %d）:'
+          % (len(hits), n_empty, n_mixed, n_sparse, n_intact))
     for n in notes:
         print('   ', n)
     if not hits:
         return
+    if n_intact:
+        print('\n提示：标记「编号连续(单本完整)」的目录只是**目录名难看**，图一张没少。'
+              '\n      删了就得重下，纯亏；想只清真丢图的，加 --only-mixed。')
     if not apply:
         print('\n[预览模式] 加 --apply 才会真正删除（走回收站，可还原）')
         return
