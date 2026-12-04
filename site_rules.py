@@ -1528,6 +1528,123 @@ def xc_model_id(page_html, expect=''):
     return links[0][0], links[0][1]
 
 
+# ===== v4.2.9：列表页卡片第二行 = xchina 唯一高覆盖率的结构化模特名 =====
+#
+# 卡片 DOM（2026-12-04 用户截图确认）：
+#   <a href="/photo/<id>" class="group block">
+#     <span class="mt-2 ... truncate">小薯条nienie</span>        ← 第一行是标题
+#     <span class="mt-1 flex ... text-subtle">
+#       <span class="min-w-0 flex-1 truncate">小薯条</span>      ← 第二行是模特名
+#       <span class="shrink-0 tabular-nums">2026-01-30</span>
+#     </span>
+#   </a>
+# 详情页 /model/<id> 胶囊只有约 10/29 覆盖率；靠标题首段猜会把作品名
+# （jk人前露出1 / 皮草露出 / 2B白花嫁）当成人名，落出 `X\X_6位hex` 套娃目录。
+# 抓列表页时把 `<photo id> -> 模特名` 持久化，详情页落盘时优先查这张表。
+# ===========================================================================
+_XC_CARD_JSON = 'xc_card_models.json'
+_XC_CARD_LOCK = threading.Lock()
+_XC_CARD_CACHE = None           # dict: photo_id(lower) -> 模特名
+_XC_CARD_MAX = 200000           # 上限，防止无限增长
+
+_RE_XC_CARD_A = re.compile(
+    r'<a\b[^>]*\bhref\s*=\s*["\'][^"\']*/(?:photo|photos)/(?:id-)?'
+    r'([0-9a-fA-F]{6,})[^"\']*["\'][^>]*>(.*?)</a\s*>', re.S | re.I)
+_RE_XC_CARD_MODEL = re.compile(
+    r'<span\b[^>]*class=["\'][^"\']*(?:mt-1|text-subtle)[^"\']*["\'][^>]*>\s*'
+    r'<span\b[^>]*class=["\'][^"\']*(?:min-w-0|flex-1|truncate)[^"\']*["\'][^>]*>\s*'
+    r'([^<]{1,60}?)\s*</span>', re.S | re.I)
+# 兜底：容器里先出现的是图标/别的标签时，直接取容器内第一段文本
+_RE_XC_CARD_MODEL_LOOSE = re.compile(
+    r'<span\b[^>]*class=["\'][^"\']*(?:mt-1|text-subtle)[^"\']*["\'][^>]*>(.*?)</span>',
+    re.S | re.I)
+_RE_XC_CARD_DATE = re.compile(
+    r'^\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,4}\s*(?:P|V|张|图|photos?))\s*$', re.I)
+
+
+def _xc_card_path():
+    base = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
+    return os.path.join(base, 'WebGrabber', _XC_CARD_JSON)
+
+
+def _xc_card_load():
+    global _XC_CARD_CACHE
+    if _XC_CARD_CACHE is not None:
+        return _XC_CARD_CACHE
+    d = {}
+    try:
+        with open(_xc_card_path(), 'r', encoding='utf-8') as f:
+            obj = json.load(f)
+        if isinstance(obj, dict):
+            d = {str(k).lower(): str(v) for k, v in obj.items() if k and v}
+    except Exception:
+        pass
+    _XC_CARD_CACHE = d
+    return d
+
+
+def register_xc_card_models(html, log=None):
+    """列表页 HTML → 登记 `<photo id> -> 模特名`，返回本次新增/更新条数
+
+    只认「卡片第二行」这个结构化位置，绝不用第一行标题去猜，避免把作品名当人名。
+    """
+    if not html or '/photo/' not in html:
+        return 0
+    found = {}
+    for m in _RE_XC_CARD_A.finditer(html):
+        pid, inner = m.group(1).lower(), m.group(2)
+        mm = _RE_XC_CARD_MODEL.search(inner) or _RE_XC_CARD_MODEL_LOOSE.search(inner)
+        if not mm:
+            continue
+        name = _html.unescape(_RE_TAG_STRIP.sub(' ', mm.group(1))).strip()
+        name = re.sub(r'\s+', ' ', name).strip(' -–—_·:：,，')
+        if not name or len(name) > 40 or _RE_XC_CARD_DATE.match(name):
+            continue
+        found[pid] = name
+    if not found:
+        return 0
+    with _XC_CARD_LOCK:
+        d = _xc_card_load()
+        changed = 0
+        for k, v in found.items():
+            if d.get(k) != v:
+                d[k] = v
+                changed += 1
+        if len(d) > _XC_CARD_MAX:
+            keep = list(d.items())[-_XC_CARD_MAX:]
+            d.clear()
+            d.update(keep)
+        if changed:
+            try:
+                p = _xc_card_path()
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                tmp = p + '.tmp'
+                with open(tmp, 'w', encoding='utf-8', newline='') as f:
+                    json.dump(d, f, ensure_ascii=False, sort_keys=True)
+                os.replace(tmp, p)
+            except Exception:
+                pass
+    if log and changed:
+        try:
+            log('  列表页模特名: 登记 %d 条（累计 %d）' % (changed, len(_xc_card_load())))
+        except Exception:
+            pass
+    return changed
+
+
+def card_model(url):
+    """按详情页 url 的 photo id 查列表页登记的模特名；没有返回 ''"""
+    if not url:
+        return ''
+    m = re.search(r'/(?:photo|photos)/(?:id-)?([0-9a-fA-F]{6,})', url)
+    if not m:
+        return ''
+    try:
+        return _xc_card_load().get(m.group(1).lower(), '') or ''
+    except Exception:
+        return ''
+
+
 def model_name(page_html, url=''):
     """取「模特名」——只认真凭实据，取不到返回 ''（调用方回落到「未识别模特」）"""
     h = page_html or ''
@@ -1697,7 +1814,9 @@ def save_subpath(page_html, url, title=''):
     # v4.2.3：e-hentai 没有「模特」概念，一个画廊就是一个目录：E-Hentai\<画廊名>
     if site_of(url) == 'ehentai':
         return [site, clean_title(title, url) or '未命名画廊']
-    model = clean_model(model_name(page_html, url)) or _NO_MODEL_DIR
+    # v4.2.9：列表页卡片第二行（结构化、覆盖率最高）优先，
+    # 详情页 /model/ 胶囊与标题猜测依次降为兜底。
+    model = clean_model(card_model(url) or model_name(page_html, url)) or _NO_MODEL_DIR
     # v4.2.8：文件夹名直接由「原来的整条标题」派生，只去掉站名后缀 / 模特名 / 尾部分类。
     # 用户对照：慕慕Momo《蛙吹梅雨 学生服 Asui Tsuyu》 - 国模套图 - 小黄书 xChina
     #        → 小黄书xChina\慕慕Momo\《蛙吹梅雨 学生服 Asui Tsuyu》

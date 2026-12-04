@@ -1009,7 +1009,7 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v4.2.8'
+APP_VERSION = 'v4.2.9'
 APP_NAME = '全能网页助手'
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
@@ -8963,6 +8963,15 @@ class ScraplingGrabberGUI:
         """
         import re
         from urllib.parse import urljoin, urlparse
+
+        # v4.2.9：xchina 列表页卡片第二行的模特名在这一层登记（全站唯一列表入口），
+        # 详情页落盘时 save_subpath() 按 photo id 查表，不再拿标题首段猜人名。
+        try:
+            if html and _site_rules is not None and 'xchina' in (
+                    urlparse(base_url).netloc or '').lower():
+                _site_rules.register_xc_card_models(html, log=self._log)
+        except Exception:
+            pass
 
         # ===== 1) 卡片式条目：带图 + 同型反复出现 =====
         card_links = self._extract_card_links(page, base_url, html)
