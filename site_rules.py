@@ -951,6 +951,22 @@ def _id_registry(log=None):
     return reg
 
 
+def _xc_team_account(page_html, canon):
+    """胶囊名不在标题里 → 这个 /model/<id> 是摄影团队/系列号，不是模特本人
+
+    实测：`会员花絮 八木芽子 战术套装` 挂在 `/model/6aa113355c01b`「铁手叫兽」下，
+    而铁手叫兽是出这套图的摄影团队。按 ID 归并会把**不同模特**的帖全塞进一个目录
+    （实测 305 个文件混在一起），所以这种情况必须放弃 ID 主键、退回按模特名归并。
+    """
+    if not canon:
+        return False
+    mt = re.search(r'<title[^>]*>(.*?)</title>', page_html or '', re.S | re.I)
+    if not mt:
+        return False
+    t = _html.unescape(_RE_TAG_STRIP.sub('', mt.group(1)))
+    return bool(t.strip()) and canon not in t
+
+
 def resolve_model_dir(root, site_dir, model_dir, log=None, page_html='', url=''):
     """主程序入口：返回该模特最终应落盘的那一层目录名（已做的都是目录名的等值替换）
 
@@ -964,9 +980,15 @@ def resolve_model_dir(root, site_dir, model_dir, log=None, page_html='', url='')
             return model_dir
         if page_html and site_of(url) == 'xchina':
             mid, canon = xc_model_id(page_html, model_dir)
-            if mid:
+            if mid and not _xc_team_account(page_html, canon):
                 return _id_registry(log).resolve_id(site_dir, mid, canon or model_dir,
                                                     model_dir, site_path)
+            if mid and _xc_team_account(page_html, canon):
+                if log:
+                    try:
+                        log('  模特「%s」是团队/系列号（ID %s），改按模特名归并' % (canon, mid))
+                    except Exception:
+                        pass
         return _registry(log).resolve(site_dir, model_dir, site_path)
     except Exception:
         return model_dir
@@ -1072,6 +1094,43 @@ _XC_NON_SERIES = {'首页', '套图', '模特', '模特/女优', '全部作品',
 #   `醉美龙亚湾 第二篇：盛夏 飞雀`   `xxx Vol.123`
 _RE_ALBUM_HINT = re.compile(r'[：:]|第\s*[一二三四五六七八九十百零〇\d]{1,4}\s*[篇期章]|(?:Vol|No)\.', re.I)
 
+# 标题开头的「系列/花絮」类修饰词——不是模特名，取模特时要先剥掉
+# 例：`会员花絮 八木芽子 战术套装` → 八木芽子
+_XC_LEAD_NOISE = (
+    '会员花絮', '会员', '花絮', '正片', '福利', '私拍', '私购', '流出', '原图',
+    '无修', '套图', '写真', '独家', '首发', '高清', '合集', '新作', '附赠',
+)
+
+
+def _xc_pick_model(last, page_html=''):
+    """面包屑最后一项 → 模特名
+
+    xchina 的面包屑末项有两种：真的模特名（`娜比`），或者**整条套图标题**
+    （`会员花絮 八木芽子 战术套装`）。团队/摄影号（如「铁手叫兽」）发的系列帖，
+    末项永远是标题，胶囊却是团队 —— 这种要从标题里把真人挖出来。
+
+    判定顺序：
+      1) 胶囊名出现在末项里 → 胶囊就是模特，直接用（最稳）
+      2) 末项有多个词、胶囊名不在其中 → 胶囊是团队/系列号，剥掉噪音词取第一个词
+      3) 其它情况 → 原样返回（保持老行为，避免误伤单词模特名）
+    """
+    s = re.sub(r'\s+', ' ', last or '').strip()
+    if not s:
+        return ''
+    cap = ''
+    for _mid, txt in _xc_model_links(page_html or '')[:1]:
+        cap = txt or ''
+    if cap and cap in s:
+        return cap
+    tokens = s.split()
+    if len(tokens) >= 2:
+        while tokens and tokens[0] in _XC_LEAD_NOISE:
+            tokens.pop(0)
+        cand = tokens[0].strip(' -–—_·:：')
+        if 1 < len(cand) <= 20:
+            return cand
+    return s
+
 
 def _xc_album_split(txt):
     """`醉美龙亚湾 第二篇：盛夏 飞雀` -> ('醉美龙亚湾 第二篇', '盛夏', '飞雀')"""
@@ -1127,7 +1186,8 @@ def _xc_meta(page_html, url='', title=''):
             series = items[-2] if items[-2] not in _XC_NON_SERIES else ''
             album = ' '.join(x for x in (head, desc) if x).strip()
         else:
-            model = last
+            # 末项可能不是模特名而是整条套图标题（团队号发的系列帖），交给 _xc_pick_model 判
+            model = _xc_pick_model(last, h)
             series = items[-2]
             if series in _XC_NON_SERIES:
                 series = ''
@@ -1251,6 +1311,32 @@ _RE_BOOK_TITLE = re.compile(r'《([^》]{1,40})》')
 _RE_VOL_NO = re.compile(r'(Vol|No|NO|VOL)\.?\s*[Nn]?\s*(\d{1,5})', re.I)
 
 
+def _xc_title_body(t, series='', model=''):
+    """标题 → 第 4 层（套图层）名
+
+    例：`会员花絮 八木芽子 战术套装 - 国模套图` → `战术套装`
+        `杨晨晨Yome 白裙 - 秀人网`             → `白裙`
+        `娜比 - 秀人网`                        → ''（剥完只剩模特名，回退合集名）
+    """
+    s = _RE_VOL_PAREN.sub('', str(t or '')).strip(' -–—_')
+    seg = re.split(r'\s+[-–—]\s+', s)
+    if len(seg) >= 2:
+        s = ' - '.join(seg[:-1])
+    s = s.strip(' -–—_')
+    if model and s.lower().startswith(model.lower()):
+        s = s[len(model):].strip(' -–—_·:：')
+    toks = [x for x in s.split() if x and x != model]
+    while toks and toks[0] in _XC_LEAD_NOISE:
+        toks.pop(0)
+    s = ' '.join(toks).strip(' -–—_·:：')
+    # `蠢沫沫《学妹的兼职》` → `学妹的兼职`，书名号不进目录名
+    if s.startswith('《') and s.endswith('》') and len(s) > 2:
+        s = s[1:-1].strip()
+    if not s or s in (series, model):
+        return ''
+    return s
+
+
 def set_title(title, url='', model='', page_html=''):
     """第三层目录名：优先「系列名 + 期号」，否则用清理后的整条标题"""
     t = clean_title(title, url)
@@ -1265,7 +1351,13 @@ def set_title(title, url='', model='', page_html=''):
             # 街拍类合集：面包屑末项本身就是套图标题（`醉美龙亚湾 第二篇 飞雀`）
             return '%s Vol.%s' % (album, vol) if vol else album
         if series:
-            return '%s Vol.%s' % (series, vol) if vol else series
+            if vol:
+                return '%s Vol.%s' % (series, vol)
+            # v4.2.5：没有期号时**别直接拿合集名当套图名** —— 那会让第 4 层退化成
+            # 「全部」，同一个模特同一个合集下的多本套图全撞进一个目录（实测 305 个
+            # 文件混在一起）。改成从标题里剥出真正的套图名，剥不出来才回退合集名。
+            body = _xc_title_body(t, series, model)
+            return body or series
         body = _RE_VOL_PAREN.sub('', t).strip(' -–—_')
         if model and body.lower().startswith(model.lower()):
             body = body[len(model):].strip(' -–—_')
