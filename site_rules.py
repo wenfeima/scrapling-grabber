@@ -1148,8 +1148,128 @@ def _xc_album_split(txt):
 
 
 
+def _xc_ld_items(h):
+    """从 JSON-LD BreadcrumbList 取面包屑名列表
+
+    2026-12 新版 xchina（xchina01.com / xchina.co）**整站不再渲染 HTML 面包屑**，
+    只在 `<script type="application/ld+json">` 里给一份 BreadcrumbList，且结构固定 5 段：
+
+        首页 / 套图 / <大类> / <分类> / <套图标题>
+        例：首页 / 套图 / 台湾工作室 / JVID / 三上悠亚《书房内性感狂撩》
+
+    这是新版唯一权威的层级来源，比从标题猜可靠得多。
+    """
+    out = []
+    for m in re.finditer(r'<script[^>]+application/ld\+json[^>]*>(.*?)</script>',
+                         h or '', re.S | re.I):
+        blob = m.group(1).strip()
+        if 'BreadcrumbList' not in blob:
+            continue
+        try:
+            data = json.loads(blob)
+        except Exception:
+            continue
+        stack = [data]
+        while stack:
+            x = stack.pop()
+            if isinstance(x, dict):
+                if x.get('@type') == 'BreadcrumbList':
+                    for it in (x.get('itemListElement') or []):
+                        if not isinstance(it, dict):
+                            continue
+                        nm = it.get('name')
+                        if not nm:
+                            item = it.get('item')
+                            if isinstance(item, dict):
+                                nm = item.get('name')
+                        if nm:
+                            out.append(re.sub(r'\s+', ' ', str(nm)).strip())
+                stack.extend(x.values())
+            elif isinstance(x, list):
+                stack.extend(x)
+        if out:
+            break
+    return out
+
+
+def _xc_title_split(t):
+    """套图标题 → (模特名, 书名)
+
+    实测形态（2026-12 新版，h1 = 面包屑第 5 段）：
+        三上悠亚《书房内性感狂撩》          -> (三上悠亚, 书房内性感狂撩)
+        高桥圣子＆三上悠亚《メガネっ娘…》    -> (高桥圣子＆三上悠亚, メガネっ娘…)
+        加纳典明x三上悠亚（FANZA）          -> (加纳典明x三上悠亚, FANZA)
+        铃铃（Vol. 1578）                  -> (铃铃, Vol.1578)
+        香港97 Vol.458（包士莱出版 Vol.458） -> (香港97, Vol.458)
+        周刊大衆 2023.3.6（週刊大衆）       -> (周刊大衆 2023.3.6, 正片)
+        摄影师FX作品集                      -> (摄影师FX作品集, 正片)
+    """
+    s = re.sub(r'\s+', ' ', str(t or '')).strip()
+    if not s:
+        return '', ''
+    # 1) 有《》→ 书名号前是署名（模特/摄影师），号内是书名
+    mb = _RE_BOOK_TITLE.search(s)
+    if mb:
+        head = s[:mb.start()].strip(' -–—_·:：')
+        book = mb.group(1).strip()
+        if head and len(head) <= 30 and re.search(r'[\u4e00-\u9fffA-Za-z]', head):
+            return clean_model(head), book or _XC_ALBUM_FALLBACK
+        return '', book or _XC_ALBUM_FALLBACK
+    # 2) 无《》→ 剥掉尾部括号（杂志名/期号冗余）
+    base = re.sub(r'\s*[（(][^（()）]{0,30}[)）]\s*$', '', s).strip()
+    paren = s[len(base):].strip(' （）()')
+    # 2a) 主体尾部带期号：`香港97 Vol.458` -> (香港97, Vol.458)
+    mc = re.match(r'^(.*?)\s*,?\s*((?:Vol|No|VOL|NO)\.?\s*\d{1,5})\s*$', base, re.I)
+    if mc and mc.group(1).strip():
+        return clean_model(mc.group(1).strip()), _norm_vol(mc.group(2))
+    # 2b) 期号只在括号里：`铃铃（Vol. 1578）` -> (铃铃, Vol.1578)
+    if paren:
+        mpar = _RE_VOL_NO.search(paren)
+        if mpar:
+            return clean_model(base), _norm_vol(mpar.group(0))
+    # 2c) 主体中部带期号：`香港97 Vol.458 写真` -> (香港97, Vol.458)
+    mv = _RE_VOL_NO.search(base)
+    if mv and base[:mv.start()].strip(' -–—_·:：'):
+        return (clean_model(base[:mv.start()].strip(' -–—_·:：')),
+                _norm_vol(mv.group(0)))
+    # 3) 全无期号：括号内容当书名；括号只是杂志名重复时判为噪音
+    head = base.strip(' -–—_·:：')
+    if paren and len(paren) <= 30:
+        # 繁体/异体字（週/刊/衆/眾/雜…）会绕过逐字比较，这里按「重合比例」判
+        core = [ch for ch in paren if not ch.isspace() and not ch.isascii()]
+        hit = sum(1 for ch in core if ch in head)
+        noise = bool(core) and hit * 2 >= len(core)
+        if not noise:
+            return clean_model(head), clean_title(paren) or _XC_ALBUM_FALLBACK
+    return clean_model(head), _XC_ALBUM_FALLBACK
+
+
+def _norm_vol(v):
+    """`Vol. 1578` / `VOL1578` -> `Vol.1578`"""
+    m = _RE_VOL_NO.search(v or '')
+    return 'Vol.%s' % m.group(2) if m else str(v or '').strip()
+
+
+def _join_album_vol(album, vol):
+    """书名 + 期号 → 目录名；书名本身就是期号时不再重复拼（`Vol.348` 不是 `Vol.348 Vol.348`）"""
+    if not vol:
+        return album
+    if re.match(r'^\s*Vol\.\d+\s*$', album or '', re.I):
+        return album
+    return '%s Vol.%s' % (album, vol)
+
+
+_XC_ALBUM_FALLBACK = '正片'
+
+
 def _xc_crumb_items(h):
-    """解析面包屑成 [名称…]（去掉纯图标/空项）"""
+    """解析面包屑成 [名称…]（去掉纯图标/空项）
+
+    新版优先 JSON-LD（唯一来源），旧版回退 HTML nav。
+    """
+    ld = _xc_ld_items(h)
+    if ld:
+        return ld
     m = _RE_XC_CRUMB_NAV.search(h or '')
     if not m:
         return []
@@ -1177,7 +1297,14 @@ def _xc_meta(page_html, url='', title=''):
     h = page_html or ''
     items = _xc_crumb_items(h)
     model = series = album = ''
-    if len(items) >= 2:
+    if len(items) >= 5:
+        # ===== 新版（JSON-LD 固定 5 段）=====
+        # 首页 / 套图 / <大类> / <分类> / <套图标题>
+        # 大类：台湾工作室 / 日本工作室 / 各国其他套图 / 中国工作室
+        # 分类：JVID / FRIDAY / PANS / 国模套图 / 日模套图 / 街拍 …
+        series = items[-2] if items[-2] not in _XC_NON_SERIES else ''
+        model, album = _xc_title_split(items[-1])
+    elif len(items) >= 2:
         last = items[-1]
         split = _xc_album_split(last) if _RE_ALBUM_HINT.search(last) else None
         if split:
@@ -1307,7 +1434,7 @@ def model_name(page_html, url=''):
 
 # 套图名：标题里常写成 `<模特>《私购流出》（Vol. 0332） - 私购流出 - 小黄书`，
 # 第三层目录只要「系列 + 期号」，别把模特名和重复的分类名再抄一遍。
-_RE_BOOK_TITLE = re.compile(r'《([^》]{1,40})》')
+_RE_BOOK_TITLE = re.compile(r'《([^》]{1,120})》')
 _RE_VOL_NO = re.compile(r'(Vol|No|NO|VOL)\.?\s*[Nn]?\s*(\d{1,5})', re.I)
 
 
@@ -1343,13 +1470,17 @@ def set_title(title, url='', model='', page_html=''):
     if not t:
         return 'untitled'
     if model and (t == model or re.sub(r'^(?:模特|Model)\s*[:：]\s*', '', t) == model):
-        return '全部套图'
+        return _XC_ALBUM_FALLBACK
     if site_of(url) == 'xchina':
         # 合集名 + 期号：`私购流出 Vol.08996` / `秀人网`
         _, series, vol, album = _xc_meta(page_html, url, title)
+        if album and album != _XC_ALBUM_FALLBACK:
+            # 街拍类合集 / 书名号内的套图名
+            return _join_album_vol(album, vol)
+        if vol:
+            return 'Vol.%s' % vol
         if album:
-            # 街拍类合集：面包屑末项本身就是套图标题（`醉美龙亚湾 第二篇 飞雀`）
-            return '%s Vol.%s' % (album, vol) if vol else album
+            return album
         if series:
             if vol:
                 return '%s Vol.%s' % (series, vol)
@@ -1385,7 +1516,7 @@ def set_title(title, url='', model='', page_html=''):
                 t = t[len(cand):].lstrip(' -–—_·:：')
                 break
         if not t.strip():
-            return '全部套图'
+            return _XC_ALBUM_FALLBACK
     # xchina 把 photo-series 分类挂在标题最后：`SM白い縄 - 书籍扫描`
     seg = re.split(r'\s+[-–—]\s+', t)
     if len(seg) >= 2 and len(seg[-1]) <= 16:
@@ -1424,13 +1555,25 @@ def save_subpath(page_html, url, title=''):
     if site_of(url) == 'xchina':
         _m, series, vol, album = _xc_meta(page_html, url, title)
         series = (series or '').strip('《》〈〉【】〖〗 ')
-        if album:
+        if not series and not album:
+            # 页面没给面包屑（详情页抓失败 / 只给了标题）：退回标题解析，
+            # 至少把「模特《书名》」拆开，不要整串塞进第四层。
+            _tm, _tb = _xc_title_split(clean_title(title, url))
+            if _tm and model == _NO_MODEL_DIR:
+                model = _tm
+            if _tb and _tb != _XC_ALBUM_FALLBACK:
+                album = _tb
+        if album and album != _XC_ALBUM_FALLBACK:
             # 街拍类：面包屑末项就是套图标题
-            name = '%s Vol.%s' % (album, vol) if vol else album
+            name = _join_album_vol(album, vol)
         elif vol:
             name = 'Vol.%s' % vol
+        elif album:
+            name = album
         else:
-            name = third if third not in (series, model, '') else '全部'
+            # v4.2.6：第三层**再也不许退化成「全部」** —— 同名套图全撞进一个目录的根源。
+            # 拿不到书名就用「正片」，至少每个套图一个独立目录。
+            name = third if third not in (series, model, '') else _XC_ALBUM_FALLBACK
         return [site, model, series, name]
 
     # 其他站：`XiuRen 秀人 Vol.n560 鱼子酱…` 这类能拆就拆成「合集 + 套图」
