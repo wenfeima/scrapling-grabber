@@ -1,77 +1,26 @@
 # ===== 构建产物 =====
-/build/
-build_v*/
 /dist/
-*.spec
-*.exe
-!/全能网页助手_GUI_v3.1.44.exe
-!/全能网页助手_GUI_v3.1.45.exe
-!/全能网页助手_GUI_v3.1.46.exe
-!/全能网页助手_GUI_v3.1.47.exe
-*.pdb
+_build_tmp*/
+_build_out/
+_build_v*/
+_build_env*/
+build/
 __pycache__/
 *.py[cod]
+*.exe
+*.pdb
+*.log
 
-# ===== 调试截图 =====
+# ===== 备份 =====
+*.bak
+*.bak-*
+*.bak_*
+
+# ===== 运行时/抓取残留 =====
+/downloads/
+tmp_*.txt
 screenshot*.png
 *.png
 *.jpg
 *.jpeg
 *.gif
-
-# ===== 一次性修复/分析脚本 =====
-_*.py
-fix_*.py
-analyze_*.py
-check_*.py
-test_*.py
-debug_*.py
-verify_*.py
-extract_*.py
-find_*.py
-gen_*.py
-regen_*.py
-disasm_*.py
-decrypt_*.py
-search_*.py
-get_*.py
-set_ver_*.py
-add_*.py
-optimize_*.py
-relax_*.py
-replace_*.py
-grep_*.ps1
-tuiimg_*.html
-*_watchdog.*
-run_watchdog.bat
-
-# ===== 其他项目目录 =====
-/Chnchts/
-/Emus/
-/Language/
-/Snap/
-/Text/
-/web-grabber/
-
-# ===== 运行时文件 =====
-*.log
-*.txt
-
-# ===== 备份与虚拟环境 =====
-*.bak
-scrapling_grabber_gui.py.v*
-*.egg-info/
-.venv/
-venv/
-!/全能网页助手_GUI_v3.1.48.exe
-!/全能网页助手_GUI_v3.1.49.exe
-!/全能网页助手_GUI_v4.0.8.exe
-!/全能网页助手_GUI_v4.0.8.spec
-
-# ===== 开发工具白名单（_*.py 的通配太狠，这几个是长期在用的正式工具）=====
-!_tool_merge_models.py
-!_tool_model_alias.py
-!_tool_fix_layout.py
-!_merge_run.py
-!_test_queue_smoke.py
-!全能网页助手_GUI_v4.2.4.spec

@@ -1,6 +1,6 @@
 # -*- mode: python; coding: utf-8 -*-
 import os
-# v4.0.8 打包配置（Python 3.15.2 venv: _build_env315）
+# v4.2.26 打包配置（yase 默认整套全抓，不再默认截 46 张）（Python 3.15.2）
 # 说明：v3.1.46~49 用的 _build_env312 随系统重装失效（uv 基础解释器 C:\Users\mawen\... 已不存在），
 #      改用机器自带的官方 Python 3.15 重建环境，依赖版本与原环境完全一致，全部有 cp315/abi3 wheel。
 
@@ -24,7 +24,7 @@ from PyInstaller.utils.hooks import collect_all
 datas = []
 binaries = []
 hiddenimports = []
-_pkgs = ('scrapling', 'windnd', 'websocket', 'playwright', 'curl_cffi', 'browserforge', 'tkinterdnd2')
+_pkgs = ('scrapling', 'windnd', 'websocket', 'playwright', 'curl_cffi', 'browserforge', 'tkinterdnd2', 'cryptography')
 for _pkg in _pkgs:
     try:
         _d, _b, _h = collect_all(_pkg)
@@ -34,7 +34,7 @@ for _pkg in _pkgs:
     except Exception:
         pass
 
-# ===== v4.0.8 关键修复：Python 3.15 的 stable-ABI shim =====
+# ===== v4.1.2 关键修复：Python 3.15 的 stable-ABI shim =====
 # cffi 编译出来的扩展（curl_cffi/_wrapper.pyd）导入表里写的是 python3t.dll，
 # 只有 Python 3.15 安装目录下的 abi3t-compat\python3t.dll 提供它。
 # PyInstaller 不会自动收集这个文件 → exe 里 `from curl_cffi import requests` 报
@@ -64,11 +64,11 @@ except Exception as _e:
     print('[spec] python3t.dll 收集失败:', _e)
 
 a = Analysis(
-    [r'F:\工作流\小工具\全能网页助手\scrapling_grabber_gui.py'],
-    pathex=[r'F:\工作流\小工具\全能网页助手'],
+    [r'L:\工作流\小工具\全能网页助手\scrapling_grabber_gui.py'],
+    pathex=[r'L:\工作流\小工具\全能网页助手'],
     binaries=binaries,
     datas=datas,
-    hiddenimports=hiddenimports + ['proxy_pool', 'site_rules'],
+    hiddenimports=hiddenimports + ['proxy_pool', 'site_rules', 'cryptography.hazmat.primitives.ciphers.aead'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -83,7 +83,7 @@ exe = EXE(
     a.binaries,
     a.datas,
     [],
-    name='全能网页助手_GUI_v4.0.8',
+    name='全能网页助手_GUI_v4.2.26',
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,

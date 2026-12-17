@@ -66,6 +66,284 @@ BROWSER_HEADERS = {
     'Sec-Fetch-User': '?1',
 }
 
+# ===== v4.2.14：登录 Cookie（整站要登录的站，例如 vipzpt.com）=====
+# 工具本身不做登录（账号密码不该塞进程序里，也不好维护），只接受「浏览器里已经登录好」
+# 的那串 Cookie，粘进来就带着登录态抓。三种粘贴形态都能认：
+#   ① 纯 Cookie 值        phpsessid=xxx; uid=yyy
+#   ② 请求头一行          Cookie: phpsessid=xxx; uid=yyy
+#   ③ Copy as cURL 整段   curl 'https://...' -H 'cookie: phpsessid=xxx; ...'
+USER_COOKIE = ''
+USER_COOKIE_DOMAIN = ''          # 只发给这个主域（含子域），避免登录态泄给无关站点
+USER_COOKIE_UA = ''              # 与 Cookie 同源的 UA（cf_clearance 这类绑定 UA，必须一起带）
+_COOKIE_LOCK = threading.Lock()
+
+
+def _cookie_reg_domain(url):
+    """取 URL 的可注册主域，用于把 Cookie 限定在该站（含子域）"""
+    try:
+        h = (urllib.parse.urlsplit(url).hostname or '').lower()
+    except Exception:
+        return ''
+    if not h:
+        return ''
+    parts = h.split('.')
+    if len(parts) >= 3 and parts[-2] in ('com', 'net', 'org', 'gov', 'edu', 'co') and len(parts[-1]) == 2:
+        return '.'.join(parts[-3:])
+    return '.'.join(parts[-2:]) if len(parts) >= 2 else h
+
+
+def _cookie_for(url):
+    """该 URL 是否该带登录 Cookie"""
+    if not USER_COOKIE:
+        return ''
+    if not USER_COOKIE_DOMAIN:
+        return USER_COOKIE
+    try:
+        h = (urllib.parse.urlsplit(url).hostname or '').lower()
+    except Exception:
+        return ''
+    if h == USER_COOKIE_DOMAIN or h.endswith('.' + USER_COOKIE_DOMAIN):
+        return USER_COOKIE
+    return ''
+
+
+def parse_cookie_input(text):
+    """把粘贴内容规整成 Cookie 头的值；认不出来返回 ''（调用方负责提示）"""
+    import re as _re
+    t = (text or '').strip()
+    if not t:
+        return ''
+    m = _re.search(r'''-H\s+['"]cookie:\s*([^'"]+)['"]''', t, _re.I)
+    if not m:
+        m = _re.search(r'''--header\s+['"]cookie:\s*([^'"]+)['"]''', t, _re.I)
+    if not m:
+        m = _re.search(r'^\s*cookie\s*:\s*(.+)$', t, _re.I | _re.M)
+    val = m.group(1) if m else t
+    val = val.strip().strip('"\'').strip()
+    # DevTools 按行复制时会一个 cookie 一行，压成标准的「; 」分隔
+    val = _re.sub(r'[\r\n]+\s*', '; ', val)
+    val = _re.sub(r';\s*;+', ';', val).strip('; ').strip()
+    if '=' not in val:
+        return ''
+    return val
+
+
+def set_user_cookie(value, for_url='', ua=''):
+    global USER_COOKIE, USER_COOKIE_DOMAIN, USER_COOKIE_UA
+    val = parse_cookie_input(value)
+    with _COOKIE_LOCK:
+        USER_COOKIE = val
+        USER_COOKIE_DOMAIN = _cookie_reg_domain(for_url) if val else ''
+        USER_COOKIE_UA = (ua or '') if val else ''
+    return val
+
+
+def has_user_cookie():
+    return bool(USER_COOKIE)
+
+
+# ===== 从浏览器 Cookie 库直接读（v4.2.12）=====
+# 用户不想为了登录态去开浏览器模式：那就把「他浏览器里已经登录好的 Cookie」从磁盘读出来，
+# 之后全程直连 HTTP 抓取。Chromium 系（Chrome/Edge/360/QQ/Brave + 工具自己的调试 profile）
+# 的 Cookie 是 AES-256-GCM 加密的，密钥在 `Local State` 的 `os_crypt.encrypted_key`，
+# 外面还套一层 Windows DPAPI（当前用户）。Firefox 是明文。
+def _dpapi_unprotect(data):
+    """Windows DPAPI 解密（当前用户）。纯 ctypes，不依赖 pywin32"""
+    if not data:
+        return b''
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _BLOB(ctypes.Structure):
+            _fields_ = [('cbData', wintypes.DWORD),
+                        ('pbData', ctypes.POINTER(ctypes.c_char))]
+
+        buf = ctypes.create_string_buffer(bytes(data), len(data))
+        blob_in = _BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        blob_out = _BLOB()
+        ok = ctypes.windll.crypt32.CryptUnprotectData(
+            ctypes.byref(blob_in), None, None, None, None, 0, ctypes.byref(blob_out))
+        if not ok:
+            return b''
+        try:
+            return ctypes.string_at(blob_out.pbData, blob_out.cbData)
+        finally:
+            ctypes.windll.kernel32.LocalFree(blob_out.pbData)
+    except Exception:
+        return b''
+
+
+def _aes_gcm_open(key, blob):
+    """Chromium v10/v11：AES-256-GCM，nonce=blob[3:15]，密文+tag=blob[15:]"""
+    nonce, body = blob[3:15], blob[15:]
+    if len(body) <= 16:
+        return b''
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        return AESGCM(key).decrypt(nonce, body, None)
+    except ImportError:
+        pass
+    except Exception:
+        return b''
+    try:
+        from Crypto.Cipher import AES
+        c = AES.new(key, AES.MODE_GCM, nonce=nonce)
+        return c.decrypt_and_verify(body[:-16], body[-16:])
+    except Exception:
+        return b''
+
+
+def _chromium_key(profile_root):
+    """读该 profile 的 Cookie 主密钥（Local State → DPAPI）"""
+    import base64
+    import json as _json
+    p = os.path.join(profile_root, 'Local State')
+    if not os.path.isfile(p):
+        return b''
+    try:
+        with open(p, 'r', encoding='utf-8') as f:
+            d = _json.load(f)
+        ek = base64.b64decode(d.get('os_crypt', {}).get('encrypted_key', ''))
+    except Exception:
+        return b''
+    if ek.startswith(b'DPAPI'):
+        ek = ek[5:]
+    key = _dpapi_unprotect(ek)
+    return key if len(key) == 32 else b''
+
+
+def _browser_cookie_dbs():
+    """列出本机可读的 Cookie 库：(标签, profile 根目录, Cookies 路径 或 firefox 库)"""
+    import glob as _glob
+    la = os.environ.get('LOCALAPPDATA') or ''
+    ra = os.environ.get('APPDATA') or ''
+    roots = [
+        ('工具内置浏览器', os.path.join(la, 'WebGrabber', 'debug_profile')),
+        ('Chrome', os.path.join(la, r'Google\Chrome\User Data')),
+        ('Edge', os.path.join(la, r'Microsoft\Edge\User Data')),
+        ('Brave', os.path.join(la, r'BraveSoftware\Brave-Browser\User Data')),
+        ('360极速', os.path.join(la, r'360ChromeX\Chrome\User Data')),
+        ('360安全', os.path.join(ra, r'360se6\User Data')),
+        ('QQ浏览器', os.path.join(la, r'Tencent\QQBrowser\User Data')),
+        ('Vivaldi', os.path.join(la, r'Vivaldi\User Data')),
+        ('Sogou', os.path.join(ra, r'SogouExplorer\Webkit')),
+    ]
+    out = []
+    for label, root in roots:
+        if not root or not os.path.isdir(root):
+            continue
+        for db in _glob.glob(os.path.join(root, '*', 'Network', 'Cookies')) + \
+                _glob.glob(os.path.join(root, 'Network', 'Cookies')) + \
+                _glob.glob(os.path.join(root, '*', 'Cookies')):
+            out.append((label, root, db, 'chromium'))
+    ff_root = os.path.join(ra, r'Mozilla\Firefox\Profiles')
+    for db in _glob.glob(os.path.join(ff_root, '*', 'cookies.sqlite')):
+        out.append(('Firefox', os.path.dirname(db), db, 'firefox'))
+    return out
+
+
+def _open_cookie_db(db_path):
+    """尽量以只读方式打开（浏览器正在跑时先复制，复制不了再试 immutable）"""
+    import shutil
+    import sqlite3
+    import tempfile
+    tmp = ''
+    try:
+        tmp = os.path.join(tempfile.gettempdir(), '_wb_ck_%d.db' % (abs(hash(db_path)) % 10 ** 8))
+        shutil.copy2(db_path, tmp)
+        return sqlite3.connect(tmp), tmp
+    except Exception:
+        pass
+    for qs in ('mode=ro', 'mode=ro&immutable=1'):
+        try:
+            uri = 'file:%s?%s' % (db_path.replace(os.sep, '/'), qs)
+            return sqlite3.connect(uri, uri=True, timeout=3), ''
+        except Exception:
+            continue
+    return None, tmp
+
+
+def read_cookies_from_disk(host, log=None):
+    """从本机浏览器库里读该域名的 Cookie → (cookie 串, 来源标签)
+
+    host 传 'vipzpt.com' 这类主域，子域会一并匹配（host_key 里带前导点的也算）。
+    """
+    host = (host or '').lower().lstrip('.')
+    if not host:
+        return '', ''
+    locked = []
+    for label, root, db, kind in _browser_cookie_dbs():
+        con, tmp = _open_cookie_db(db)
+        if con is None:
+            # Edge 这类浏览器会独占锁住 Cookies 库，运行时读不到 —— 记下来给用户一句明确提示
+            if label not in locked:
+                locked.append(label)
+            continue
+        try:
+            cur = con.cursor()
+            pairs = []
+            if kind == 'firefox':
+                cur.execute('select host,name,value from moz_cookies where host like ?',
+                            ('%' + host + '%',))
+                for h, n, v in cur.fetchall():
+                    if n and v:
+                        pairs.append('%s=%s' % (n, v))
+            else:
+                key = _chromium_key(root)
+                if not key:
+                    continue
+                cur.execute('select host_key,name,encrypted_value from cookies where host_key like ?',
+                            ('%' + host + '%',))
+                for hk, nm, ev in cur.fetchall():
+                    if not nm or not ev:
+                        continue
+                    ev = bytes(ev)
+                    if ev[:3] in (b'v10', b'v11'):
+                        val = _aes_gcm_open(key, ev)
+                    elif ev[:3] == b'v20':
+                        # Chrome 127+ 的应用绑定加密，密钥由系统服务托管，读不了
+                        if log:
+                            log('  Cookie 库[%s]: %s 是 v20 应用绑定加密，无法解密（该浏览器需关闭后改用内置浏览器登录）'
+                                % (label, nm))
+                        continue
+                    else:
+                        val = _dpapi_unprotect(ev)
+                    if not val:
+                        continue
+                    # Chrome DB v24+：明文前面有 32 字节 SHA256(host_key) 摘要，先剥掉
+                    try:
+                        import hashlib as _hl
+                        if len(val) > 32 and _hl.sha256((hk or '').encode('utf-8')).digest() == val[:32]:
+                            val = val[32:]
+                    except Exception:
+                        pass
+                    try:
+                        txt = val.decode('utf-8')
+                    except Exception:
+                        continue
+                    if txt and txt.isprintable():
+                        pairs.append('%s=%s' % (nm, txt))
+            if pairs:
+                return '; '.join(pairs), label
+        except Exception:
+            continue
+        finally:
+            try:
+                con.close()
+            except Exception:
+                pass
+            if tmp and os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+    if locked and log:
+        log('  Cookie 库: %s 正被浏览器占用（Chromium 系会独占锁库），'
+            '关掉它再点开始即可自动读取' % '、'.join(locked))
+    return '', ''
+
+
 # 图片专用请求头：CDN 会看 Accept / Sec-Fetch-* 判断是不是真浏览器在取图，
 # 用文档头（Sec-Fetch-Dest: document）会被 Cloudflare 判成爬虫直接 403
 IMAGE_HEADERS = {
@@ -748,12 +1026,28 @@ def _is_cdn_host(host):
     return h.startswith(('img.', 'upload.', 'static.', 'cdn.', 'pic.'))
 
 
-# 界面可调的请求间隔（秒）：page = 站点 HTML，cdn = 图片 CDN（默认是 page 的 1/6）
+# v4.2.14：图片不能只看主机名前缀。4khd 的图在 `i0.wp.com`，vipzpt / xchina 也有把图
+# 放在主域 `/upload/xxx.jpg` 上的情况 —— 旧判据会把这些图按「页面」的 1.2 秒逐一排队，
+# 30 张图光排队就 36 秒；浏览器同时开 6 条连接、1~3 秒就渲染完，体感自然是「比打开
+# 网页还慢」。现在按「路径上的图片扩展名」+「主机名前缀」两个判据分类。
+_IMG_URL_RE = re.compile(r'\.(?:jpe?g|jfif|png|gif|webp|avif|bmp)(?:$|[?#])', re.I)
+
+
+def _is_img_url(url):
+    """这条 URL 是在取图片吗（含主域 /upload/ 这类没有 img. 前缀的图床）"""
+    try:
+        p = urllib.parse.urlsplit(url)
+    except Exception:
+        return False
+    return bool(_IMG_URL_RE.search(p.path or '')) or _is_cdn_host(p.netloc)
+
+
+# 界面可调的请求间隔（秒）：page = 站点 HTML，cdn = 图片（默认是 page 的 1/6）
 _RATE_GAP = {'page': 1.2, 'cdn': 0.20}
 
 
 def set_rate_gap(page_gap):
-    """界面「请求间隔」改了就同步到这里；图片 CDN 按 1/6 取，最少 0.08 秒。"""
+    """界面「请求间隔」改了就同步到这里；图片按 1/6 取，最少 0.08 秒。"""
     try:
         g = max(0.1, min(10.0, float(page_gap)))
     except Exception:
@@ -762,16 +1056,24 @@ def set_rate_gap(page_gap):
     _RATE_GAP['cdn'] = max(0.08, round(g / 6.0, 3))
 
 
-def rate_gap_for(host):
-    """每主机的最小请求间隔（秒）。图片 CDN 可以快，站点页面必须慢。"""
-    return _RATE_GAP['cdn'] if _is_cdn_host(host) else _RATE_GAP['page']
+def rate_gap_for(target):
+    """最小请求间隔（秒）。target 可以是完整 URL 或主机名。
+
+    图片（含主域上的 /upload/xxx.jpg）按 CDN 节奏；HTML 页面按「间隔」。
+    """
+    if isinstance(target, str) and '://' in target:
+        is_img = _is_img_url(target)
+    else:
+        is_img = _is_cdn_host(target)
+    return _RATE_GAP['cdn'] if is_img else _RATE_GAP['page']
 
 
 def _rate_wait(url):
-    """按主机排队放行，带 ±30% 抖动（固定节奏本身就是反爬特征）。
+    """按 (主机, 类型) 排队放行，带 ±30% 抖动（固定节奏本身就是反爬特征）。
 
     锁内 sleep 是有意的：它把「N 个线程一起冲」压成「每 gap 秒放一个」，
     这正是限速本身，不是性能问题。
+    图片和页面分开计数：同一台主机既发 HTML 又发图片时，图片不该被页面的 1.2 秒拖住。
     """
     try:
         host = (urllib.parse.urlsplit(url).netloc or '').lower()
@@ -779,15 +1081,18 @@ def _rate_wait(url):
         return
     if not host:
         return
-    gap = rate_gap_for(host)
+    kind = 'img' if _is_img_url(url) else 'page'
+    gap = _RATE_GAP['cdn'] if kind == 'img' else _RATE_GAP['page']
     if gap <= 0:
         return
+    key = (host, kind)
     with _RATE_LOCK:
         now = time.time()
-        nxt = _RATE_NEXT.get(host, 0)
+        nxt = _RATE_NEXT.get(key, 0)
         if nxt > now:
             time.sleep(min(nxt - now, 6.0))
-        _RATE_NEXT[host] = time.time() + gap * (0.7 + random.random() * 0.6)
+        _RATE_NEXT[key] = time.time() + gap * (0.7 + random.random() * 0.6)
+
 _POOL_NOTES = []       # 待输出到日志的熔断说明（由 _drain_pool_notes 取走）
 
 
@@ -910,6 +1215,18 @@ def _maybe_bootstrap_pool(resp, url=''):
         pass
 
 
+def pixiv_artwork_id(url):
+    """v4.2.25：识别 pixiv 作品页，返回作品 id（不是作品页返回 ''）。
+
+    pixiv 作品页是一张 SPA 单页：一个作品的所有图（多页漫画/插画）都在同一页里，
+    地址后面拼 /2、/2#pics 之类的「帖内翻页」全是 404（实测会白等 30 秒/作品）。
+    所有原图地址由页面内接口 /ajax/illust/<id>/pages 一次给出。
+    """
+    m = re.match(r'^https?://(?:www\.)?pixiv\.net/(?:[a-z]{2}(?:-[a-z]{2})?/)?artworks/(\d+)',
+                 (url or '').strip(), re.I)
+    return m.group(1) if m else ''
+
+
 def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=True,
              pool_first=True, prefer=None):
     """带代理容错 + 会话复用的 GET，返回 requests/curl_cffi 的 Response。
@@ -942,6 +1259,18 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
     hdrs = dict(BROWSER_HEADERS if headers is None else headers)
     if referer:
         hdrs.setdefault('Referer', referer)
+    # v4.2.14：登录 Cookie（只在用户填了、且域名对得上时才带，不影响其它站）
+    _ck_here = ''
+    try:
+        _ck_here = _cookie_for(url)
+        if _ck_here and not any(k.lower() == 'cookie' for k in hdrs):
+            hdrs['Cookie'] = _ck_here
+        # v4.2.14：cf_clearance 这类 Cookie 绑定「IP + UA」，UA 必须跟登录时那个浏览器一致，
+        # 否则 Cloudflare 直接 403。Cookie 从浏览器读出来时把 UA 一起记下、一起发。
+        if _ck_here and USER_COOKIE_UA:
+            hdrs['User-Agent'] = USER_COOKIE_UA
+    except Exception:
+        pass
     # ⓪-1 限速：同一主机排队放行（v3.1.53）。防封靠节奏，不靠换节点。
     _rate_wait(url)
     try:
@@ -962,6 +1291,12 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
     modes = HttpSessions.order() if allow_proxy_fallback else (False,)
     if prefer == 'system':
         modes = (True,)
+    # v4.2.25：pixiv 图床（i.pximg.net / s.pximg.net）直连必超时（实测 8s 拿不到任何响应），
+    # 只有系统代理能通；直连优先会让每张图白等 10 秒连接超时。这里直接代理优先，失败再退回直连。
+    if _host_now.endswith('.pximg.net') or _host_now == 'pximg.net':
+        modes = (True, False) if allow_proxy_fallback else (False,)
+        if prefer == 'system':
+            modes = (True,)
     # 网络层异常：requests 与 curl_cffi 的都要接住，否则换通道的逻辑失效
     net_errs = [requests.exceptions.ProxyError, requests.exceptions.ConnectionError,
                 requests.exceptions.Timeout, requests.exceptions.SSLError]
@@ -982,7 +1317,10 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
         # 自己塞一个旧 UA（Chrome/120 配 Chrome/152 指纹）Cloudflare 直接判 403，
         # 所以交给库自己填 UA / Accept-Encoding，调用方的其它头（Referer 等）照旧保留。
         if type(sess).__module__.startswith('curl_cffi'):
-            req_hdrs.pop('User-Agent', None)
+            # v4.2.14：带登录 Cookie 时不剥 UA —— cf_clearance 绑定 UA，
+            # 用 curl_cffi 自己的 UA 去配浏览器的 cf_clearance 必然 403
+            if not (_ck_here and USER_COOKIE_UA):
+                req_hdrs.pop('User-Agent', None)
             req_hdrs.pop('Accept-Encoding', None)
         try:
             # (连接超时, 读取超时)：连接阶段短一些，直连不通能快速切到代理通道
@@ -1009,8 +1347,146 @@ def http_get(url, headers=None, timeout=30, referer=None, allow_proxy_fallback=T
 # 图片扩展名
 IMG_EXTS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.avif')
 
-APP_VERSION = 'v4.2.9'
+APP_VERSION = 'v4.2.26'
 APP_NAME = '全能网页助手'
+
+# ===== v4.2.15：工作线程 → 界面 的日志队列 =====
+# 工作线程一行都不碰控件，只往这里塞；主线程每 120ms 批量刷。
+# 目的：彻底断掉「跨线程 Tk 调用抛 RuntimeError: main thread is not in main loop」
+# 冒充「抓取失败」的路子（这是「每个图库都抓不全」的元凶之一）。
+_LOG_QUEUE = []
+_LOG_Q_LOCK = threading.Lock()
+_LOG_FILE_LOCK = threading.Lock()
+
+
+def _harden_tk_vars():
+    """给 Tk 变量的 get/set 加线程安全兜底（全局打一次，幂等）。
+
+    为什么必须这么做：抓取线程里散落着 ~200 处 ``self.xxx_var.get()``。
+    跨线程读 Tk 变量在主线程忙的时候会抛
+    ``RuntimeError: main thread is not in main loop``，而这些调用大多在
+    try/except 里，异常被当成「这次页面抓失败」吞掉 → 整帖图片丢失。
+
+    ⚠ 只能逐个类打，不能只打 tk.Variable：
+    StringVar / IntVar / DoubleVar / BooleanVar **各自覆盖了 get/set**
+    （都直接走 globalgetvar / getint / getdouble / getboolean），
+    只 patch 基类对它们完全无效（第一版就是这么写的，测试当场抓出来）。
+
+    语义：
+      * get 成功 → 记下最后一次的值；失败 → 返回上次的值（任务期间参数不变）
+      * set 失败 → 只记值不抛（逻辑层用到的值仍然对，界面稍后自然同步）
+    """
+    try:
+        import weakref
+    except Exception:
+        return
+    last = weakref.WeakKeyDictionary()
+    lock = threading.Lock()
+
+    def _wrap_get(orig_get):
+        def safe_get(self):
+            try:
+                v = orig_get(self)
+                try:
+                    with lock:
+                        last[self] = v
+                except Exception:
+                    pass
+                return v
+            except Exception:
+                try:
+                    with lock:
+                        return last.get(self)
+                except Exception:
+                    return None
+        safe_get._wg_safe = True
+        return safe_get
+
+    def _wrap_set(orig_set):
+        def safe_set(self, value):
+            try:
+                with lock:
+                    last[self] = value
+            except Exception:
+                pass
+            try:
+                return orig_set(self, value)
+            except Exception:
+                return None
+        safe_set._wg_safe = True
+        return safe_set
+
+    for _cls in (tk.Variable, tk.StringVar, tk.IntVar, tk.DoubleVar, tk.BooleanVar):
+        # get / set 要分开判：StringVar / IntVar / DoubleVar 只有自己的 get，
+        # set 是继承来的（父类 patch 过就是安全的），之前把两者绑在一起判，
+        # 结果这三个子类一个都没打上 —— 测试直接抓到 sv.get() 还是原名。
+        try:
+            og = _cls.__dict__.get('get')
+            if og is not None and not getattr(og, '_wg_safe', False):
+                _cls.get = _wrap_get(og)
+        except Exception:
+            pass
+        try:
+            os_ = _cls.__dict__.get('set')
+            if os_ is not None and not getattr(os_, '_wg_safe', False):
+                _cls.set = _wrap_set(os_)
+        except Exception:
+            pass
+
+
+def _acquire_single_instance():
+    """单实例互斥：同一台机器只允许一个抓取程序在跑。
+
+    两个实例同时抓同一个站是「抓不全」的最强放大器：
+      * 往同一个保存目录写同名 img_001.jpg → 互相覆盖
+      * 各跑一份限速器 → 实际请求速率翻倍 → 站点反爬直接掐
+      * 共用 ~/.scrapling_grabber_config.json → 参数互相覆盖（一边 min_size=0、
+        一边 100KB，日志里就出现「最小尺寸 0KB」却按 100KB 跳过）
+      * 共用同一个日志文件 → 两份进度交错，看着就像「每个图库都缺几张」
+
+    已存在实例时把它的窗口拉到前台，然后本进程直接退出。
+    PyInstaller onefile 只有子进程执行 Python，引导进程不会误触发。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        # Local\ 而不是 Global\：普通用户可创建，且同一登录会话足够（多用户各自一份）
+        h = k32.CreateMutexW(None, True, 'Local\\QuannengWangyeZhushou_SingleInstance_v1')
+        if not h:
+            return True, None
+        # ERROR_ALREADY_EXISTS = 183
+        if k32.GetLastError() == 183:
+            try:
+                u32 = ctypes.windll.user32
+                found = []
+
+                @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+                def _enum(hwnd, _lp):
+                    if not u32.IsWindowVisible(hwnd):
+                        return True
+                    n = u32.GetWindowTextLengthW(hwnd)
+                    if n <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(n + 1)
+                    u32.GetWindowTextW(hwnd, buf, n + 1)
+                    if APP_NAME in buf.value:
+                        found.append(hwnd)
+                        return False
+                    return True
+
+                u32.EnumWindows(_enum, 0)
+                if found:
+                    u32.ShowWindow(found[0], 9)          # SW_RESTORE
+                    u32.SetForegroundWindow(found[0])
+            except Exception:
+                pass
+            return False, h
+        return True, h
+    except Exception:
+        return True, None
 
 # ===== 界面主题（深色科技蓝 / 浅色简约，可一键切换）=====
 UI_FONT = 'Microsoft YaHei UI'
@@ -1452,6 +1928,10 @@ class ScraplingGrabberGUI:
         self.is_running = False
         self.stop_flag = threading.Event()
         self.pause_flag = threading.Event()  # 暂停标志
+        # v4.2.19：两层目录（站名/模特）时的图片名前缀表
+        # key = 规范化后的绝对目录路径，value = '283_'
+        # 没有独立套图层的站点，靠这个前缀避免同模特多套图互相覆盖。
+        self._dir_name_prefix = {}
         # v4.2.1 任务队列：运行中也能继续往里排任务，前一个跑完自动接下一个。
         # 只做「串行」不做并行 —— HttpSessions/限速器/日志/TaskTree/停止标志全是单例，
         # 两个任务同时跑会互相覆盖（任务列表串行、日志混行、停止停不干净）。
@@ -1461,6 +1941,14 @@ class ScraplingGrabberGUI:
         self._stop_then_next = False  # 「跳过当前继续下一个」的一次性标记
         self._queue_keep_log = False  # 队列接续时不清屏，保留上一轮日志
         self.cfg = load_config()
+        # v4.2.14：恢复上次填的登录 Cookie（整站要登录的站用，作用域按当初那个网址算）
+        try:
+            _ck_saved = self.cfg.get('user_cookie') or ''
+            if _ck_saved:
+                set_user_cookie(_ck_saved, self.cfg.get('user_cookie_url') or '',
+                                ua=self.cfg.get('user_cookie_ua') or '')
+        except Exception:
+            pass
         # 「本次取页面」的临时结果（CDP 直读图片列表、页面里的 m3u8 流地址）走线程本地：
         # 全站模式是多线程并发抓帖的，用实例属性会被别的线程覆盖（v3.1.15 修串图）
         self._cdp_tls = threading.local()
@@ -1981,6 +2469,10 @@ class ScraplingGrabberGUI:
         self.cfg.pop('auto_page_max', None)
         self.cfg.update({
             'url': self.url_var.get().strip(),
+            # v4.2.14：登录 Cookie 跟着设置一起存，重开软件还在
+            'user_cookie': USER_COOKIE,
+            'user_cookie_url': self.cfg.get('user_cookie_url') or self.url_var.get().strip(),
+            'user_cookie_ua': USER_COOKIE_UA,
             'save_dir': os.path.normpath(self.dir_var.get().strip()),
             'sillytavern_dir': self.st_dir_var.get().strip() or r'L:\SillyTavern-1.11.5整合包\SillyTavern-1.11.5',
             'save_dirs': list(getattr(self, '_dir_history', [])),
@@ -2877,9 +3369,8 @@ class ScraplingGrabberGUI:
                 self._log('酒馆服务启动失败: %s' % e)
                 return
         # 3) 启动并嵌入调试浏览器（若没在跑），复用现有「浏览器模式」
-        if not self._is_debug_browser_running():
-            self._launch_debug_browser()
-            time.sleep(3)
+        if not self._debug_browser_usable():
+            self._ensure_debug_browser()
         # 4) 用 CDP 在调试浏览器里打开酒馆界面，并切到「浏览器」页签
         try:
             from urllib.parse import quote as _q
@@ -3015,6 +3506,105 @@ class ScraplingGrabberGUI:
             return active.get('url', '') or ''
         except Exception:
             return ''
+
+    def _cdp_user_agent(self):
+        """读内置浏览器真实 UA（cf_clearance 绑 UA，必须原样带）"""
+        import json as _json
+        import requests as _rq
+        try:
+            tabs = _rq.get('http://127.0.0.1:9222/json/list', timeout=4).json()
+        except Exception:
+            return ''
+        pages = [t for t in tabs if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')]
+        for tgt in pages:
+            try:
+                import websocket as _ws
+                ws = _ws.create_connection(tgt['webSocketDebuggerUrl'], timeout=6)
+                ws.send(_json.dumps({'id': 1, 'method': 'Runtime.evaluate',
+                                     'params': {'expression': 'navigator.userAgent',
+                                                'returnByValue': True}}))
+                for _ in range(20):
+                    msg = _json.loads(ws.recv())
+                    if msg.get('id') == 1:
+                        ua = (msg.get('result', {}).get('result', {}) or {}).get('value', '')
+                        ws.close()
+                        return ua or ''
+                ws.close()
+            except Exception:
+                continue
+        return ''
+
+    def _auto_login_cookie(self, url, quiet=False):
+        """按「内置浏览器(CDP) → 本机浏览器 Cookie 库」的顺序找登录态
+
+        返回 (cookie, ua, 来源说明)。全程不需要切浏览器模式：拿到 Cookie 之后
+        列表页 / 详情页 / 图片下载都走直连 HTTP。
+        """
+        ck, ua, src = '', '', ''
+        try:
+            ck = self._cdp_cookies_for(url)
+            if ck:
+                ua = self._cdp_user_agent()
+                src = '内置浏览器'
+        except Exception:
+            ck = ''
+        if not ck:
+            try:
+                host = _cookie_reg_domain(url)
+                ck, label = read_cookies_from_disk(host, log=None if quiet else self._log)
+                if ck:
+                    src = '%s 的 Cookie 库' % label
+            except Exception:
+                pass
+        return ck, ua, src
+
+    def _cdp_cookies_for(self, url):
+        """从内置调试浏览器读取该网址的登录 Cookie（用户在里面登录过就有）
+
+        v4.2.14：站点整站要登录时，最省事的路径不是让用户去复制 Cookie，而是
+        「在内置浏览器里登录一次」—— 调试浏览器用的是持久 profile
+        （`WebGrabber_debug_profile`），登录态本来就存在里面，这里用 CDP
+        `Storage.getCookies` 取出来直接当请求头用，图片下载等非 CDP 通道也带上。
+        """
+        import json as _json
+        import requests as _rq
+        try:
+            host = (urllib.parse.urlsplit(url).hostname or '').lower()
+        except Exception:
+            return ''
+        if not host:
+            return ''
+        try:
+            tabs = _rq.get('http://127.0.0.1:9222/json/list', timeout=4).json()
+        except Exception:
+            return ''
+        pages = [t for t in tabs if t.get('type') == 'page' and t.get('webSocketDebuggerUrl')]
+        if not pages:
+            return ''
+        data = {}
+        for tgt in pages:
+            try:
+                import websocket as _ws
+                ws = _ws.create_connection(tgt['webSocketDebuggerUrl'], timeout=8)
+                ws.send(_json.dumps({'id': 1, 'method': 'Storage.getCookies', 'params': {}}))
+                for _ in range(30):
+                    msg = _json.loads(ws.recv())
+                    if msg.get('id') == 1:
+                        data = msg.get('result', {}) or {}
+                        break
+                ws.close()
+            except Exception:
+                data = {}
+            if data.get('cookies'):
+                break
+        keep = []
+        for c in (data.get('cookies') or []):
+            d = (c.get('domain') or '').lstrip('.').lower()
+            if not d or not c.get('name'):
+                continue
+            if host == d or host.endswith('.' + d):
+                keep.append('%s=%s' % (c.get('name'), c.get('value')))
+        return '; '.join(keep)
 
     def _http_get(self, url, timeout=30, headers=None):
         """带代理容错的 GET（统一走模块级 http_get：直连优先，失败再回退系统代理）"""
@@ -4420,6 +5010,9 @@ class ScraplingGrabberGUI:
         self.enqueue_btn.pack(side='left', padx=(4, 0))
         self.queue_btn = ttk.Button(url_frame, text='队列(0)', width=8, command=self._queue_window)
         self.queue_btn.pack(side='left', padx=(4, 0))
+        # v4.2.14：整站要登录的站（vipzpt 这类）把浏览器登录态借给工具
+        self.cookie_btn = ttk.Button(url_frame, text='Cookie', width=8, command=self._cookie_dialog)
+        self.cookie_btn.pack(side='left', padx=(4, 0))
         self._load_url_history()
 
 
@@ -4502,6 +5095,7 @@ class ScraplingGrabberGUI:
         grp_entry.pack(side='right', padx=(0, 24))
         for txt, cmd in (('AI对话', self._toggle_ai_float_window),
                          ('酒馆', self._open_sillytavern),
+                         ('目录规则', self._open_layout_editor),
                          ('游戏修改', self._toggle_game_mod_window),
                          ('预约资料', self._open_appt_window),
                          ('自动填写', self._appt_fill)):
@@ -4511,7 +5105,7 @@ class ScraplingGrabberGUI:
                                           command=self._open_independent_browser)
         self.independent_btn.pack(side='left', padx=(0, 8))
         self.browser_btn = ttk.Button(grp_tools, text='启动调试浏览器', style='Feature.TButton',
-                                      command=self._launch_debug_browser)
+                                      command=self._ensure_debug_browser)
         self.browser_btn.pack(side='left', padx=(0, 8))
         self.theme_btn = ttk.Button(grp_tools, style='Feature.TButton',
                                     text='切换浅色' if self.theme_name == 'dark' else '切换深色',
@@ -4714,7 +5308,9 @@ class ScraplingGrabberGUI:
         tree_frame = ttk.Frame(task_frame)
         tree_frame.pack(fill='both', expand=True)
         # v4.0.7：进度拆成「图片进度 / 视频进度」两列（隐藏列 save_dir/url 仍在最后）
-        cols = ('no', 'title', 'progress', 'video_progress', 'speed', 'status', 'save_dir', 'url')
+        # v4.2.20：末尾加「添加时间」列（前面 8 个索引不变，_update_task 不用改）
+        cols = ('no', 'title', 'progress', 'video_progress', 'speed', 'status',
+                'save_dir', 'url', 'added')
         self.task_tree = ttk.Treeview(tree_frame, columns=cols, show='headings', height=6)
         self.task_tree.heading('no', text='序号')
         # 序号列点击排序
@@ -4761,12 +5357,44 @@ class ScraplingGrabberGUI:
             for idx, (_, item) in enumerate(items):
                 self.task_tree.move(item, '', idx)
         self.task_tree.heading('status', command=sort_by_status)
+
+        # v4.2.20：添加时间列（点一次早→晚，再点晚→早，第三次回默认）
+        self.task_tree.heading('added', text='添加时间')
+        self._added_sort_state = 0
+
+        def _added_sec(s):
+            try:
+                hh, mm, ss = str(s or '').split(':')
+                return int(hh) * 3600 + int(mm) * 60 + int(ss)
+            except Exception:
+                return 0
+
+        def sort_by_added():
+            items = [(self.task_tree.set(it, 'added'), it)
+                     for it in self.task_tree.get_children('')]
+            if self._added_sort_state == 0:
+                items.sort(key=lambda x: _added_sec(x[0]))
+                self._added_sort_state = 1
+            elif self._added_sort_state == 1:
+                items.sort(key=lambda x: _added_sec(x[0]), reverse=True)
+                self._added_sort_state = 2
+            else:
+                def _no(it):
+                    v = self.task_tree.set(it, 'no')
+                    return int(v) if str(v).isdigit() else 0
+                items.sort(key=lambda x: _no(x[1]))
+                self._added_sort_state = 0
+            for idx, (_, it) in enumerate(items):
+                self.task_tree.move(it, '', idx)
+
+        self.task_tree.heading('added', command=sort_by_added)
         self.task_tree.column('no', width=35, anchor='center')
-        self.task_tree.column('title', width=500, anchor='w')
+        self.task_tree.column('title', width=430, anchor='w')
         self.task_tree.column('progress', width=72, anchor='center')
         self.task_tree.column('video_progress', width=72, anchor='center')
         self.task_tree.column('speed', width=70, anchor='center')
         self.task_tree.column('status', width=70, anchor='center')
+        self.task_tree.column('added', width=72, anchor='center')
         self.task_tree.heading('save_dir', text='保存目录')
         self.task_tree.column('save_dir', width=0, stretch=False)  # 隐藏列
         self.task_tree.heading('url', text='帖子URL')
@@ -4829,7 +5457,10 @@ class ScraplingGrabberGUI:
 
         # 显示所有任务
         for task in self.all_tasks:
-            self.task_tree.insert('', 'end', values=task)
+            _v = list(task)
+            while len(_v) < 9:
+                _v.append(time.strftime('%H:%M:%S'))
+            self.task_tree.insert('', 'end', values=tuple(_v[:9]))
 
     def _show_task_context_menu(self, event):
         """显示任务列表右键菜单"""
@@ -4903,7 +5534,25 @@ class ScraplingGrabberGUI:
         # 否则同一个模特会在站点目录下并排长两个文件夹，图被拆成两半。
         # v4.2.3：xchina 改成按「模特 ID」认人（同一人所有套图都挂同一个 /model/<id>），
         # 标题显示名怎么变（朱可儿Flora / 心上可Flora / Barbie可儿）都落同一个目录。
-        if len(out) >= 2 and _site_rules is not None:
+        # v4.2.17：站点配了目录模板、且模板里没有 {model} 时，第二层已经不是模特了，
+        # 再拿它去「模特归并」会把日期/组号当人名改掉，必须跳过。
+        _do_model_merge = True
+        try:
+            if _site_rules is not None:
+                _tpl = _site_rules.layout_template(url or '')
+                if _tpl and '{model}' not in _tpl:
+                    _do_model_merge = False
+                # v4.2.20：默认结构只有两层（站名/套图，如亚色图库、e-hentai）时，
+                # 第二层是套图名不是人名。就算模板里写了 {model}，也不能拿它做模特归并，
+                # 否则「DDiDDi 軍裝寫真 卡其與迷彩」会被当成模特名改写/截断。
+                if _do_model_merge:
+                    _def = _site_rules._save_subpath_default(
+                        page_html or '', url or '', title or '')
+                    if len([x for x in (_def or []) if str(x or '').strip()]) < 3:
+                        _do_model_merge = False
+        except Exception:
+            pass
+        if len(out) >= 2 and _site_rules is not None and _do_model_merge:
             try:
                 out[1] = _site_rules.resolve_model_dir(
                     root, out[0], out[1], log=self._log,
@@ -4913,7 +5562,20 @@ class ScraplingGrabberGUI:
                     self._log('  模特名归并失败（忽略）: %s' % str(_me)[:80])
                 except Exception:
                     pass
-        return os.path.join(root, *out)
+        full = os.path.join(root, *out)
+        # v4.2.19：模板层数不足 3（例如只要「站名/模特」两层）时，同一个模特的多套图
+        # 会落进同一个目录，而文件名固定 img_001.jpg —— 后一套直接覆盖前一套。
+        # 这里算一个套图前缀（283_），下载时拼成 283_img_001.jpg，互不踩。
+        # 三层及以上的正常结构 → 前缀为空串，行为完全不变。
+        try:
+            _pfx = _site_rules.flat_name_prefix(url or '', out, page_html or '', title or '')
+            if _pfx:
+                self._dir_name_prefix[os.path.normcase(os.path.abspath(full))] = _pfx
+                self._log('  目录只有 %d 层，图片名加套图前缀避免覆盖: %simg_001.jpg'
+                          % (len(out), _pfx))
+        except Exception:
+            pass
+        return full
 
     def _get_progress_file(self, save_dir):
         """进度文件放在软件数据目录（保存目录外），清空保存目录不影响断点续传"""
@@ -4975,6 +5637,30 @@ class ScraplingGrabberGUI:
                 json.dump(data, f, ensure_ascii=False, indent=2)
         except Exception as e:
             self._log('保存进度失败: %s' % e)
+
+    def _count_album_files(self, post_dir):
+        """数这套图在目录里真正落了多少张。
+
+        v4.2.19：两层目录（站名/模特）时同一个模特的多套图共用一个目录，
+        直接数目录会虚高（一套 8P 的组旁边躺着 100 张别人的图 → 判定「完整」），
+        所以有套图前缀时只数带前缀的文件：283_img_001.jpg。
+        """
+        _EXT = ('.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.avif',
+                '.mp4', '.webm', '.mov', '.m4v')
+        try:
+            names = os.listdir(post_dir)
+        except Exception:
+            return 0
+        pfx = ''
+        try:
+            pfx = self._dir_name_prefix.get(
+                os.path.normcase(os.path.abspath(post_dir)), '') or ''
+        except Exception:
+            pfx = ''
+        if pfx:
+            return len([n for n in names
+                        if n.startswith(pfx) and n.lower().endswith(_EXT)])
+        return len([n for n in names if n.lower().endswith(_EXT)])
 
     def _mark_post_completed(self, save_dir, post_url, completed_urls):
         """标记一个帖子为已完成，并保存进度"""
@@ -5308,6 +5994,366 @@ class ScraplingGrabberGUI:
             self._log('已手动清理临时截图: 删除 %d 张' % removed)
         else:
             self._log('临时截图目录为空，无需清理')
+
+    # ===== v4.2.17 站点目录规则（每个站单独定制储存结构）=====
+    _LAYOUT_DEFAULT = {
+        '_doc': ('站点目录规则。键 = 站点标识（mzitu / xchina / 4khd …）或域名；'
+                 '值 = 路径模板，/ 或 \\ 分层，渲染后为空的层自动丢弃。'
+                 '变量: {site}{model}{title}{date}{ymd}{year}{month}{day}'
+                 '{photos}{photos_p}{id}{host}{site_key}。'
+                 '删掉某站点的键 = 回默认三层（站名/模特/套图）。'
+                 '_limits: 每套最多抓多少张，0 或省略 = 不限（如 {"_limits": {"yase": 0}}）。'),
+        'mzitu': '{site}/{model}/{date} {photos_p} {id}',
+    }
+
+    # v4.2.18：预设方案（界面上点选，不用手写模板）
+    _LAYOUT_PRESETS = [
+        ('站名 / 模特 / 日期 张数 组号', '{site}/{model}/{date} {photos_p} {id}'),
+        ('站名 / 模特 / 年份 / 日期 张数 组号', '{site}/{model}/{year}/{date} {photos_p} {id}'),
+        ('站名 / 年份 / 日期 模特 张数 组号', '{site}/{year}/{date} {model} {photos_p} {id}'),
+        ('站名 / 模特 / 组号 日期 张数', '{site}/{model}/{id} {date} {photos_p}'),
+        ('站名 / 日期 张数 组号（不要模特层）', '{site}/{date} {photos_p} {id}'),
+        # v4.2.19：两层。图片名自动带套图前缀（283_img_001.jpg），否则同模特多套互相覆盖
+        ('站名 / 模特（两层，图片名带组号）', '{site}/{model}'),
+        ('站名 / 模特 / 年份（两层+年份）', '{site}/{model}/{year}'),
+    ]
+
+    # 预览用的样例数据（真实一套，让用户看懂"最终会变成什么路径"）
+    _LAYOUT_SAMPLES = {
+        'mzitu': {'model': '文子oil', 'title': '2026-12-06 8P 283', 'date': '2026-12-06',
+                  'ymd': '20261206', 'year': '2026', 'month': '12', 'day': '06',
+                  'photos': '8', 'photos_p': '8P', 'id': '283', 'host': 'mzitu.click'},
+        '_default': {'model': '朱可儿', 'title': '私购流出 Vol.10934', 'date': '2026-12-05',
+                     'ymd': '20261205', 'year': '2026', 'month': '12', 'day': '05',
+                     'photos': '42', 'photos_p': '42P', 'id': '10934', 'host': 'xchina01.com'},
+    }
+
+    def _layout_sample(self, key, site_name):
+        base = dict(self._LAYOUT_SAMPLES.get(key) or self._LAYOUT_SAMPLES['_default'])
+        base['site'] = site_name or '站名'
+        base['site_key'] = key or ''
+        return base
+
+    def _layout_dialog(self):
+        """站点目录规则：点选预设 / 自定义模板 / 实时预览落盘路径"""
+        import json as _json
+        if _site_rules is None:
+            self._log('站点规则模块未加载，无法设置目录规则')
+            return
+        win = getattr(self, 'layout_win', None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            win.focus_set()
+            return
+
+        win = tk.Toplevel(self.root)
+        self.layout_win = win
+        win.title('站点目录规则')
+        win.geometry('800x820')
+        win.transient(self.root)
+
+        sites = [('%s  (%s)' % (disp, k), k)
+                 for k, disp in sorted((_site_rules.SITE_DISPLAY or {}).items(),
+                                       key=lambda x: x[1])]
+
+        # --- 站点选择 ---
+        top = ttk.LabelFrame(win, text='1. 选站点')
+        top.pack(fill='x', padx=10, pady=(10, 6))
+        row = ttk.Frame(top)
+        row.pack(fill='x', padx=8, pady=6)
+        ttk.Label(row, text='站点:').pack(side='left')
+        # 默认落在 mzitu（用户当前要改的就是它），没有就取第一个
+        _def_label = sites[0][0] if sites else ''
+        for _label, _k in sites:
+            if _k == 'mzitu':
+                _def_label = _label
+                break
+        site_var = tk.StringVar(value=_def_label)
+        site_cb = ttk.Combobox(row, textvariable=site_var, state='readonly', width=26,
+                               values=[s[0] for s in sites])
+        site_cb.pack(side='left', padx=(4, 12))
+        cur_lbl = ttk.Label(row, text='', style='Muted.TLabel')
+        cur_lbl.pack(side='left')
+
+        # v4.2.20：每套最多抓多少张（写进配置的 _limits 段，抓取时读）
+        row2 = ttk.Frame(top)
+        row2.pack(fill='x', padx=8, pady=(0, 6))
+        ttk.Label(row2, text='每套最多:').pack(side='left')
+        cap_var = tk.StringVar(value='0')
+        ttk.Entry(row2, textvariable=cap_var, width=6).pack(side='left', padx=(4, 4))
+        ttk.Label(row2, text='张（0 = 不限，默认整套全抓；嫌某站一套太多才填数字截断）',
+                  style='Muted.TLabel').pack(side='left')
+
+        def cur_key():
+            txt = site_var.get()
+            for label, k in sites:
+                if label == txt:
+                    return k
+            return ''
+
+        # --- 预设 ---
+        mid = ttk.LabelFrame(win, text='2. 选结构（点一下，下面立刻显示会存成什么样）')
+        mid.pack(fill='x', padx=10, pady=6)
+        pick = tk.StringVar(value='')
+        custom_var = tk.StringVar(value='')
+
+        def on_pick(*_a):
+            v = pick.get()
+            if v == '__custom__':
+                custom_entry.state(['!disabled'])
+                custom_entry.focus_set()
+            else:
+                custom_entry.state(['disabled'])
+                custom_var.set(v)
+            refresh_preview()
+
+        for label, tpl in self._LAYOUT_PRESETS:
+            rb = ttk.Radiobutton(mid, text=label, value=tpl, variable=pick, command=on_pick)
+            rb.pack(anchor='w', padx=12, pady=1)
+        crow = ttk.Frame(mid)
+        crow.pack(fill='x', padx=12, pady=(4, 8))
+        ttk.Radiobutton(crow, text='自定义:', value='__custom__', variable=pick,
+                        command=on_pick).pack(side='left')
+        custom_entry = ttk.Entry(crow, textvariable=custom_var, state='disabled')
+        custom_entry.pack(side='left', fill='x', expand=True, padx=(6, 0))
+
+        # --- 预览 ---
+        pv = ttk.LabelFrame(win, text='3. 预览（拿真实一套试给你看）')
+        pv.pack(fill='x', padx=10, pady=6)
+        pv_txt = tk.StringVar(value='')
+        _dark = getattr(self, 'theme_name', 'dark') == 'dark'
+        tk.Label(pv, textvariable=pv_txt, justify='left', anchor='w',
+                 font=('Consolas', 10),
+                 bg='#1e1e1e' if _dark else '#f6f8fa',
+                 fg='#7ee787' if _dark else '#0a6b2e',
+                 padx=10, pady=8).pack(fill='x', padx=8, pady=8)
+
+        def cur_tpl():
+            v = pick.get()
+            if v == '__custom__':
+                return custom_var.get().strip()
+            return v
+
+        def _tpl_label(tpl):
+            """把模板翻译成人话：匹配到预设就显示预设名，否则叫「自定义」"""
+            if not tpl:
+                return '默认（站名 / 模特 / 套图）'
+            for label, t in self._LAYOUT_PRESETS:
+                if t == tpl:
+                    return label
+            return '自定义'
+
+        def refresh_preview(*_a):
+            key = cur_key()
+            disp = (_site_rules.SITE_DISPLAY or {}).get(key, key)
+            tpl = cur_tpl()
+            cur_lbl.config(text='当前: %s' % _tpl_label(_site_rules.layout_template('', key)))
+            if not tpl:
+                pv_txt.set('（还没选结构）')
+                return
+            layers = _site_rules.render_layout(tpl, self._layout_sample(key, disp))
+            if not layers:
+                pv_txt.set('模板无效，检查一下变量名')
+                return
+            # v4.2.19：层数不足 3 → 文件名会带套图前缀，预览也按真实来
+            _sample = self._layout_sample(key, disp)
+            _pfx = ''
+            if len(layers) < 3:
+                _pfx = (str(_sample.get('id') or '') or
+                        str(_sample.get('ymd') or '') or '') + '_'
+            pv_txt.set('会存成：\n\n' + os.sep.join(layers) +
+                       '\n' + os.sep.join(layers + [_pfx + 'img_001.jpg']))
+
+        custom_var.trace_add('write', lambda *_a: (pick.get() == '__custom__') and refresh_preview())
+
+        # --- 变量说明 ---
+        var_box = ttk.LabelFrame(win, text='能用哪些东西（写在花括号里）')
+        var_box.pack(fill='x', padx=10, pady=6)
+        tips = [
+            ('{site}', '站名，如 颜值即正义'), ('{model}', '模特名，取不到就不建这层'),
+            ('{title}', '套图名（默认算法给的）'), ('{date}', '2026-12-06'),
+            ('{year}', '2026'), ('{month}', '12'), ('{day}', '06'),
+            ('{photos}', '张数 8'), ('{photos_p}', '8P'), ('{id}', '组号 283'),
+        ]
+        grid = ttk.Frame(var_box)
+        grid.pack(fill='x', padx=8, pady=6)
+        for i, (k, v) in enumerate(tips):
+            ttk.Label(grid, text=k, font=('Consolas', 9)).grid(
+                row=i // 3, column=(i % 3) * 2, sticky='w', padx=(0, 2), pady=1)
+            ttk.Label(grid, text=v, style='Muted.TLabel').grid(
+                row=i // 3, column=(i % 3) * 2 + 1, sticky='w', padx=(0, 18), pady=1)
+
+        # --- 底部按钮条：先占位（side=bottom），否则会被下面 expand 的列表挤出窗口 ---
+        bar = ttk.Frame(win)
+        bar.pack(side='bottom', fill='x', padx=10, pady=(0, 10))
+
+        # --- 已配置列表 ---
+        lst = ttk.LabelFrame(win, text='已经设过的站点')
+        lst.pack(fill='both', expand=True, padx=10, pady=6)
+        tv = ttk.Treeview(lst, columns=('site', 'tpl'), show='headings', height=3)
+        tv.heading('site', text='站点')
+        tv.heading('tpl', text='结构')
+        tv.column('site', width=150, anchor='w')
+        tv.column('tpl', width=520, anchor='w')
+        tv.pack(fill='both', expand=True, padx=8, pady=(6, 0))
+
+        def refresh_list():
+            for it in tv.get_children():
+                tv.delete(it)
+            try:
+                cfg = _site_rules.layout_config(reload=True)
+            except Exception:
+                cfg = {}
+            for k, v in (cfg or {}).items():
+                tv.insert('', 'end', values=(k, v))
+            cur_lbl.config(text='当前: %s' %
+                           _tpl_label(_site_rules.layout_template('', cur_key())))
+
+        def on_site_change(*_a):
+            key = cur_key()
+            try:
+                tpl = _site_rules.layout_template('', key)
+            except Exception:
+                tpl = ''
+            if tpl:
+                if any(t == tpl for _l, t in self._LAYOUT_PRESETS):
+                    pick.set(tpl)
+                    custom_entry.state(['disabled'])
+                    custom_var.set(tpl)
+                else:
+                    pick.set('__custom__')
+                    custom_entry.state(['!disabled'])
+                    custom_var.set(tpl)
+            else:
+                pick.set(self._LAYOUT_PRESETS[0][1])
+                custom_var.set(self._LAYOUT_PRESETS[0][1])
+                custom_entry.state(['disabled'])
+            try:
+                cap_var.set(str(_site_rules.site_photo_cap(
+                    key, _site_rules.site_cap_default(key)) or 0))
+            except Exception:
+                cap_var.set('0')
+            refresh_preview()
+
+        site_cb.bind('<<ComboboxSelected>>', on_site_change)
+
+        # --- 按钮（容器已在上面占好位）---
+        def do_save():
+            key = cur_key()
+            tpl = cur_tpl()
+            if not key:
+                self._log('没选站点')
+                return
+            if not tpl:
+                self._log('结构是空的，选一个预设或填自定义')
+                return
+            try:
+                p = _site_rules.LAYOUT_CONFIG_PATH
+                d = {}
+                if os.path.exists(p):
+                    with open(p, 'r', encoding='utf-8-sig') as f:
+                        d = _json.load(f) or {}
+                if not isinstance(d, dict):
+                    d = {}
+                d.setdefault('_doc', self._LAYOUT_DEFAULT['_doc'])
+                d[key] = tpl
+                # 每套张数上限：0 = 不限，也要显式写进配置。
+                # 以前 0 是「删掉这个键」，删完抓取时又回落站点默认（yase = 46），
+                # 界面上写着「不限」实际还是 46 —— 用户就是被这个坑到的。
+                try:
+                    _cap = int(str(cap_var.get() or '0').strip() or 0)
+                except Exception:
+                    _cap = 0
+                if _cap < 0:
+                    _cap = 0
+                _lim = d.get('_limits')
+                if not isinstance(_lim, dict):
+                    _lim = {}
+                _lim[key] = _cap
+                d['_limits'] = _lim
+                tmp = p + '.tmp'
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    _json.dump(d, f, ensure_ascii=False, indent=2)
+                    f.write('\n')
+                os.replace(tmp, p)
+                _site_rules.layout_config(reload=True)
+                layers = _site_rules.render_layout(
+                    tpl, self._layout_sample(key, (_site_rules.SITE_DISPLAY or {}).get(key, key)))
+                self._log('目录规则已保存 [%s]: %s' % (key, tpl))
+                self._log('  每套最多: %s' % ('%d 张' % _cap if _cap > 0 else '不限'))
+                if layers:
+                    self._log('  下次抓取会存到: %s' % os.sep.join(layers))
+                refresh_list()
+                refresh_preview()
+            except Exception as _e:
+                self._log('保存失败: %s' % str(_e)[:140])
+
+        def do_reset():
+            key = cur_key()
+            try:
+                p = _site_rules.LAYOUT_CONFIG_PATH
+                if os.path.exists(p):
+                    with open(p, 'r', encoding='utf-8-sig') as f:
+                        d = _json.load(f) or {}
+                    if isinstance(d, dict) and key in d:
+                        del d[key]
+                        with open(p, 'w', encoding='utf-8') as f:
+                            _json.dump(d, f, ensure_ascii=False, indent=2)
+                            f.write('\n')
+                _site_rules.layout_config(reload=True)
+                self._log('已恢复默认 [%s]（站名/模特/套图 三层）' % key)
+                refresh_list()
+                on_site_change()
+            except Exception as _e:
+                self._log('恢复默认失败: %s' % str(_e)[:140])
+
+        def do_open_file():
+            try:
+                p = _site_rules.LAYOUT_CONFIG_PATH
+                if not os.path.exists(p):
+                    with open(p, 'w', encoding='utf-8') as f:
+                        _json.dump(self._LAYOUT_DEFAULT, f, ensure_ascii=False, indent=2)
+                        f.write('\n')
+                os.startfile(p)
+            except Exception as _e:
+                self._log('打开文件失败: %s' % str(_e)[:140])
+
+        def do_del_selected():
+            sel = tv.selection()
+            if not sel:
+                return
+            k = tv.item(sel[0], 'values')[0]
+            try:
+                p = _site_rules.LAYOUT_CONFIG_PATH
+                with open(p, 'r', encoding='utf-8-sig') as f:
+                    d = _json.load(f) or {}
+                if k in d:
+                    del d[k]
+                    with open(p, 'w', encoding='utf-8') as f:
+                        _json.dump(d, f, ensure_ascii=False, indent=2)
+                        f.write('\n')
+                _site_rules.layout_config(reload=True)
+                self._log('已删除规则: %s' % k)
+                refresh_list()
+            except Exception as _e:
+                self._log('删除失败: %s' % str(_e)[:140])
+
+        ttk.Button(bar, text='保存并生效', style='Accent.TButton',
+                   command=do_save).pack(side='left')
+        ttk.Button(bar, text='恢复默认', command=do_reset).pack(side='left', padx=(8, 0))
+        ttk.Button(bar, text='删除选中', command=do_del_selected).pack(side='left', padx=(8, 0))
+        ttk.Button(bar, text='打开配置文件', command=do_open_file).pack(side='right')
+        ttk.Button(bar, text='关闭', command=win.destroy).pack(side='right', padx=(0, 8))
+
+        on_site_change()
+        refresh_list()
+
+    def _open_layout_editor(self):
+        """打开「站点目录规则」设置窗口（点选式，不用手写 JSON）"""
+        try:
+            self._layout_dialog()
+        except Exception as _e:
+            self._log('打开目录规则窗口失败: %s' % str(_e)[:140])
 
     def _open_settings(self):
         """打开设置窗口：保存目录/线程/超时/最小图 + AI 模型与服务配置"""
@@ -7761,26 +8807,77 @@ class ScraplingGrabberGUI:
         return self._logfile_path
 
     def _log(self, msg):
-        """输出日志（同时写入界面与日志文件）"""
+        """输出日志（同时写入界面与日志文件）
+
+        v4.2.15 重写。日志是全程序唯一被「工作线程」高频调用的 UI 入口，旧实现两条都踩线：
+
+          1) 直接 insert / see / update_idletasks —— 每一行都是一次跨线程 Tk 调用。
+             主线程正在 after 回调 / 对话框里时，Tcl 会抛
+             ``RuntimeError: main thread is not in main loop``。
+             这个异常顺着调用栈冒进抓取层，被当成「抓不到页面」→ 整帖图全丢，
+             用户看到的就是「每个图库都抓不全」。
+          2) update_idletasks 每行一次 —— 3.5 万行日志 = 3.5 万次强制重绘，
+             这是「感觉比打开网页还慢」的主要来源。
+
+        现在：工作线程只入队 + 写文件（两把锁），UI 由主线程每 120ms 批量刷一次。
+        """
         timestamp = time.strftime('%H:%M:%S')
         line = '[%s] %s\n' % (timestamp, msg)
-        try:
-            self.log_text.insert('end', line)
-            self.log_text.see('end')
-        except Exception:
-            pass
-        # 落盘：排障时可直接读文件，无需用户手动复制
+        # 落盘：多线程共用一把锁，避免行被撕开 / 与按天改名的 replace 打架
         try:
             fp = self._logfile()
             if fp:
-                with open(fp, 'a', encoding='utf-8') as f:
-                    f.write(line)
+                with _LOG_FILE_LOCK:
+                    with open(fp, 'a', encoding='utf-8') as f:
+                        f.write(line)
         except Exception:
             pass
+        # 主线程：直接写控件（不再每次 update_idletasks）
+        if threading.current_thread() is threading.main_thread():
+            try:
+                self.log_text.insert('end', line)
+                self.log_text.see('end')
+            except Exception:
+                pass
+            return
+        # 工作线程：只入队，绝不碰控件
+        with _LOG_Q_LOCK:
+            _LOG_QUEUE.append(line)
+            if len(_LOG_QUEUE) > 6000:
+                del _LOG_QUEUE[:1500]      # 极端刷屏时丢最老的，别把内存吃爆
+        self._ensure_log_pump()
+
+    def _ensure_log_pump(self):
+        """在主线程挂一个节拍，把工作线程攒下的日志批量刷到界面上（只挂一次）"""
+        if getattr(self, '_log_pump_on', False):
+            return
+        self._log_pump_on = True
         try:
-            self.root.update_idletasks()
+            self.root.after(120, self._log_pump_tick)
         except Exception:
-            pass
+            self._log_pump_on = False
+
+    def _log_pump_tick(self):
+        """主线程：取走队列里的日志一次性插入（每 120ms 一拍）"""
+        chunk = ''
+        try:
+            with _LOG_Q_LOCK:
+                if _LOG_QUEUE:
+                    chunk = ''.join(_LOG_QUEUE)
+                    del _LOG_QUEUE[:]
+        except Exception:
+            chunk = ''
+        if chunk:
+            try:
+                self.log_text.insert('end', chunk)
+                self.log_text.see('end')
+                self.log_text.update_idletasks()
+            except Exception:
+                pass
+        try:
+            self.root.after(120, self._log_pump_tick)
+        except Exception:
+            self._log_pump_on = False
 
     def _clean_url(self, url):
         """清理网址：去空白 + 去掉粘贴时带进来的尾部中文（如从对话复制时带的"的图"等）"""
@@ -7826,6 +8923,40 @@ class ScraplingGrabberGUI:
                 pass
         return job
 
+    def _snapshot_run_params(self):
+        """主线程：把界面上所有 *_var 读成一份普通 dict，供工作线程只读。
+
+        v4.2.15：工作线程里那 ~200 处 self.xxx_var.get() 是跨线程 Tk 调用的源头。
+        现在每轮开始时拍一份快照，抓取路径改读快照，剩下的旧调用点由
+        _harden_tk_vars() 兜底，双保险。
+        """
+        snap = {}
+        try:
+            items = list(vars(self).items())
+        except Exception:
+            return snap
+        for name, obj in items:
+            if not name.endswith('_var'):
+                continue
+            try:
+                snap[name] = obj.get()
+            except Exception:
+                continue
+        return snap
+
+    def _rp(self, name, default=None):
+        """线程安全读本轮参数：优先快照，其次兜底读 Tk，最后给默认值。"""
+        snap = getattr(self, '_run_params', None)
+        if isinstance(snap, dict) and name in snap:
+            return snap[name]
+        obj = getattr(self, name, None)
+        if obj is None:
+            return default
+        try:
+            return obj.get()
+        except Exception:
+            return default
+
     def _apply_job(self, job):
         """把队列里的参数还原到界面控件上"""
         try:
@@ -7843,6 +8974,116 @@ class ScraplingGrabberGUI:
                 var.set(job[key])
             except Exception:
                 pass
+
+    def _cookie_dialog(self):
+        """登录 Cookie：把浏览器的登录态借给工具（整站要登录的站用）"""
+        win = tk.Toplevel(self.root)
+        win.title('登录 Cookie - %s' % APP_NAME)
+        win.geometry('780x440')
+        try:
+            win.transient(self.root)
+        except Exception:
+            pass
+        pad = ttk.Frame(win, padding=12)
+        pad.pack(fill='both', expand=True)
+
+        ttk.Label(pad, text='整站要登录的站（例如 vipzpt.com）：先在浏览器登录，再把登录态粘进来。',
+                  wraplength=740, justify='left').pack(anchor='w')
+        tip = ('三种粘贴方式都认：\n'
+               '   ① Cookie 值：phpsessid=xxx; uid=yyy\n'
+               '   ② 请求头：Cookie: phpsessid=xxx; uid=yyy\n'
+               '   ③ 整段 cURL：Chrome 开发者工具 → 网络(Network) → 右键该请求 → Copy as cURL\n'
+               'Cookie 只发给「网址」栏那个站的主域及其子域，抓别的站不会带过去。')
+        ttk.Label(pad, text=tip, foreground='#666', justify='left').pack(anchor='w', pady=(8, 8))
+
+        box = tk.Text(pad, height=11, wrap='word', undo=True)
+        box.pack(fill='both', expand=True)
+        if USER_COOKIE:
+            box.insert('1.0', USER_COOKIE)
+
+        row = ttk.Frame(pad)
+        row.pack(fill='x', pady=(8, 0))
+        status = ttk.Label(row, text=('当前：已设置（%d 字符）' % len(USER_COOKIE))
+                           if USER_COOKIE else '当前：未设置')
+        status.pack(side='left')
+
+        def _paste_clip():
+            try:
+                data = win.clipboard_get()
+            except Exception:
+                messagebox.showinfo('提示', '剪贴板里没有文本', parent=win)
+                return
+            box.delete('1.0', 'end')
+            box.insert('1.0', data)
+
+        def _clear():
+            box.delete('1.0', 'end')
+            set_user_cookie('', '')
+            self.cfg['user_cookie'] = ''
+            self.cfg['user_cookie_url'] = ''
+            save_config(self.cfg)
+            status.config(text='当前：未设置')
+            self._log('登录 Cookie: 已清除')
+
+        def _apply():
+            raw = box.get('1.0', 'end')
+            if not raw.strip():
+                _clear()
+                win.destroy()
+                return
+            val = set_user_cookie(raw, self.url_var.get().strip(),
+                                  ua=getattr(self, '_pending_ua', '') or '')
+            if not val:
+                messagebox.showwarning('认不出来', '这段内容里没有 k=v 形式的 Cookie，请重新复制。', parent=win)
+                return
+            self.cfg['user_cookie'] = val
+            self.cfg['user_cookie_url'] = self.url_var.get().strip()
+            self.cfg['user_cookie_ua'] = USER_COOKIE_UA
+            save_config(self.cfg)
+            status.config(text='当前：已设置（%d 字符）' % len(val))
+            self._log('登录 Cookie: 已应用（%d 字符，作用域 %s）'
+                      % (len(val), USER_COOKIE_DOMAIN or '未限定'))
+            win.destroy()
+
+        def _from_browser():
+            """从浏览器取登录态：先内置浏览器(CDP)，再本机各浏览器 Cookie 库"""
+            tgt = (self.url_var.get() or '').strip()
+            if not tgt:
+                messagebox.showinfo('提示', '先把目标网址填进「网址」框，再来读取', parent=win)
+                return
+            status.config(text='正在读取浏览器登录态…')
+            try:
+                win.update_idletasks()
+            except Exception:
+                pass
+            ck, ua, src = '', '', ''
+            try:
+                # 内置浏览器没开就别为这个去启动它 —— 直接读磁盘库
+                if self._is_debug_browser_running():
+                    ck = self._cdp_cookies_for(tgt)
+                    if ck:
+                        ua = self._cdp_user_agent()
+                        src = '内置浏览器'
+                if not ck:
+                    ck, label = read_cookies_from_disk(_cookie_reg_domain(tgt), log=self._log)
+                    if ck:
+                        src = '%s 的 Cookie 库' % label
+            except Exception as _e:
+                self._log('Cookie 读取失败（%s）' % str(_e)[:60])
+            if not ck:
+                status.config(text='没读到：请确认已在某个浏览器里登录该站')
+                return
+            box.delete('1.0', 'end')
+            box.insert('1.0', ck)
+            self._pending_ua = ua
+            status.config(text='已从%s读到 %d 个 Cookie，点「应用」生效'
+                               % (src, len(ck.split('; '))))
+
+        ttk.Button(row, text='应用', style='Accent.TButton', command=_apply).pack(side='right')
+        ttk.Button(row, text='清除', command=_clear).pack(side='right', padx=(6, 0))
+        ttk.Button(row, text='从剪贴板粘贴', command=_paste_clip).pack(side='right', padx=(6, 0))
+        ttk.Button(row, text='从内置浏览器读取', command=_from_browser).pack(side='right', padx=(6, 0))
+        box.focus_set()
 
     def _update_queue_btn(self):
         try:
@@ -8033,6 +9274,11 @@ class ScraplingGrabberGUI:
 
     def _start_crawl(self):
         """开始抓取"""
+        # v4.2.15：双启动闸门。以前只靠按钮 disabled，队列/快捷键/重入路径都能绕过去，
+        # 一旦两个抓取线程并行，同一站点请求速率翻倍、目录同名文件互覆盖。
+        if getattr(self, 'is_running', False):
+            self._log('已有任务在跑，本次「开始」已忽略（要换任务请用队列，或先点停止）')
+            return
         # v3.1.53：把界面上「请求间隔」同步到限速器（Spinbox 直接输入不走 command 时也能生效）
         try:
             set_rate_gap(self.req_gap_var.get())
@@ -8103,20 +9349,50 @@ class ScraplingGrabberGUI:
 
             # CDP模式下自动检测并启动调试浏览器（尊重用户在下拉框的选择）
             if self.render_mode_var.get() == '浏览器模式(CDP)':
-                if not self._is_debug_browser_running():
+                if not self._debug_browser_usable():
                     self._log('未检测到调试浏览器，正在自动启动...')
-                    self._launch_debug_browser()
-                    # 等待浏览器启动
-                    import time
-                    for i in range(10):
-                        time.sleep(1)
-                        if self._is_debug_browser_running():
-                            self._log('调试浏览器启动成功')
-                            break
+                    if self._ensure_debug_browser():
+                        self._log('调试浏览器启动成功')
                     else:
                         self._log('警告：调试浏览器启动超时，请手动点"启动调试浏览器"按钮')
 
+            # v4.2.14：登录态自动接管 —— 直连抓取也能用
+            # 顺序：内置浏览器(CDP，含真实 UA) → 本机各浏览器 Cookie 库（磁盘解密）
+            # 拿到 Cookie 后，列表页 / 详情页 / 图片下载全程走直连 HTTP，不需要浏览器模式
+            # 2026-12-06：mzitu 是公开站点，不需要登录态；跳过「读浏览器 Cookie 库」
+            # 这一步（要枚举本机所有浏览器的加密库，纯属白等十几秒）
+            # 2026-12-07：yase（亚色图库）同样公开，一并跳过
+            _mz_no_login = False
+            try:
+                _mz_no_login = (_site_rules is not None and
+                                _site_rules.site_of(url) in ('mzitu', 'yase'))
+            except Exception:
+                _mz_no_login = False
+            if not has_user_cookie() and not _mz_no_login:
+                try:
+                    _ck_auto, _ua_auto, _src = self._auto_login_cookie(url)
+                except Exception:
+                    _ck_auto, _ua_auto, _src = '', '', ''
+                if _ck_auto:
+                    set_user_cookie(_ck_auto, url, ua=_ua_auto)
+                    self.cfg['user_cookie'] = _ck_auto
+                    self.cfg['user_cookie_url'] = url
+                    self.cfg['user_cookie_ua'] = _ua_auto
+                    save_config(self.cfg)
+                    self._log('登录态: 已从%s读取 %d 个 Cookie（作用域 %s）%s，全程直连抓取'
+                              % (_src, len(_ck_auto.split('; ')), USER_COOKIE_DOMAIN,
+                                 '，UA 一并带上' if _ua_auto else ''))
+                else:
+                    self._log('登录态: 没找到该站的登录 Cookie（%s）。'
+                              '整站要登录的站请在浏览器登录一次，或点「Cookie」手动粘贴'
+                              % (_cookie_reg_domain(url) or '?'))
+
+            # v4.2.15：抓取参数在「主线程这里」一次拍定，工作线程全程只读这份。
+            # 之前工作线程直接 .get() 界面变量，跨线程读 Tk 会抛
+            # main thread is not in main loop，被上层当成「抓不到页面」→ 整帖丢图。
+            self._run_params = self._snapshot_run_params()
             self.is_running = True
+            self._auth_refresh_at = 0.0   # v4.2.14：新一轮抓取允许一次 Cookie 自动续期
             self.stop_flag.clear()
             self.start_btn.config(state='disabled')
             self.pause_btn.config(state='normal', text='暂停')
@@ -8227,14 +9503,18 @@ class ScraplingGrabberGUI:
             return True
         return False
 
-    def _fetch_page(self, url, timeout=15, page_follow=True):
+    def _fetch_page(self, url, timeout=15, page_follow=True, _auth_retry=0):
         """抓取网页，支持直连、浏览器渲染、CDP浏览器模式，返回 (html, page)
 
         page_follow：CDP 模式下要不要在本层做「站内翻页」（把网址去 .html 后拼 /2.html、/3.html…）。
         抓列表页时传 False —— 列表翻页由 _crawl_whole_site 的外层循环按「页码」负责，
         本层再翻一遍既重复又会让「页码」看起来失效（v3.1.15 修）。
         """
-        render_mode = self.render_mode_var.get()
+        # v4.2.15：这个函数 100% 跑在工作线程里，原来第一行就 .get() 界面变量。
+        # 主线程恰好忙（对话框 / after 回调 / 日志重绘）时，第一行就抛
+        # RuntimeError: main thread is not in main loop，连一个字节的网络请求都没发出去，
+        # 上层日志记成「抓取失败: 连续 3 次抓不到页面」—— 看着像站点挡了，其实是自己在崩。
+        render_mode = self._rp('render_mode_var', '直连模式') or '直连模式'
         self._log('抓取模式: %s' % render_mode)
         html = ''
         if render_mode == '浏览器模式(CDP)':
@@ -8242,22 +9522,20 @@ class ScraplingGrabberGUI:
             import requests
             import json
             import time
-            # 自动检测并启动调试浏览器
-            if not self._is_debug_browser_running():
+            # 自动检测并启动调试浏览器（v4.2.26：统一走 _ensure_debug_browser，内部有锁，不会多线程重复启动）
+            if not self._debug_browser_usable():
                 self._log('未检测到调试浏览器（9222端口），正在自动启动...')
-                self._launch_debug_browser()
-                # 等待浏览器启动（最多12秒）
-                for _i in range(12):
-                    time.sleep(1)
-                    if self._is_debug_browser_running():
-                        self._log('调试浏览器已就绪')
-                        break
+                if self._ensure_debug_browser():
+                    self._log('调试浏览器已就绪')
                 else:
                     raise Exception('调试浏览器启动超时，请手动点击"启动调试浏览器"按钮后重试')
             try:
                 import websocket
                 from urllib.parse import urlparse as _urlparse
                 import threading
+                # v4.2.26：本机 9222 的请求一律不走代理（环境变量/系统 HTTP_PROXY 会把 127.0.0.1 也转给代理 → 连接失败）
+                _cdp_http = requests.Session()
+                _cdp_http.trust_env = False
                 # 全局锁：CDP 取页面串行化（多线程复用同一标签页时避免互踩）
                 if not hasattr(self, '_cdp_fetch_lock'):
                     self._cdp_fetch_lock = threading.Lock()
@@ -8266,7 +9544,7 @@ class ScraplingGrabberGUI:
                     reuse_ws_url = None
                     need_navigate = True
                     try:
-                        _tabs = requests.get('http://127.0.0.1:9222/json', timeout=5).json()
+                        _tabs = _cdp_http.get('http://127.0.0.1:9222/json', timeout=5).json()
                         _page_tabs = [t for t in _tabs if t.get('type') == 'page']
                         _target_domain = _urlparse(url).netloc
                         for _t in _page_tabs:
@@ -8291,7 +9569,7 @@ class ScraplingGrabberGUI:
                         _ws_url = reuse_ws_url
                     else:
                         # 获取浏览器级调试连接（用于创建/关闭标签页）
-                        ver_resp = requests.get('http://127.0.0.1:9222/json/version', timeout=5)
+                        ver_resp = _cdp_http.get('http://127.0.0.1:9222/json/version', timeout=5)
                         browser_ws_url = ver_resp.json().get('webSocketDebuggerUrl')
                         if not browser_ws_url:
                             raise Exception('无法获取浏览器调试地址')
@@ -8319,7 +9597,7 @@ class ScraplingGrabberGUI:
                         tab_ws_url = None
                         for _try in range(20):
                             try:
-                                tabs = requests.get('http://127.0.0.1:9222/json', timeout=5).json()
+                                tabs = _cdp_http.get('http://127.0.0.1:9222/json', timeout=5).json()
                                 for t in tabs:
                                     if t.get('id') == target_id and t.get('webSocketDebuggerUrl'):
                                         tab_ws_url = t['webSocketDebuggerUrl']
@@ -8358,7 +9636,7 @@ class ScraplingGrabberGUI:
                         except Exception:
                             pass
                         try:
-                            _tabs2 = requests.get('http://127.0.0.1:9222/json', timeout=5).json()
+                            _tabs2 = _cdp_http.get('http://127.0.0.1:9222/json', timeout=5).json()
                             for _t2 in _tabs2:
                                 if _t2.get('type') == 'page' and str(_t2.get('url', '')).startswith('http'):
                                     try:
@@ -8395,17 +9673,19 @@ class ScraplingGrabberGUI:
                             return send_cdp(cmd_id, method, params, _retry + 1)
 
                     # 导航到用户输入的URL（复用标签且URL一致时跳过导航，避免触发反爬）
+                    # v4.2.25：先 Page.enable 再导航 —— 原来在导航之后才 enable，
+                    # 浏览器早就发完 loadEventFired，事件收不到，每个页面都白等满 15 秒
+                    # （实测 pixiv 每页/每作品稳定卡 28~30 秒就是这么来的）。
+                    try:
+                        send_cdp(9, 'Page.enable')
+                    except Exception:
+                        pass
+
                     if need_navigate:
                         self._log('CDP浏览器模式: 正在导航到 %s' % url[:80])
                         send_cdp(1, 'Page.navigate', {'url': url})
                     else:
                         self._log('CDP浏览器模式: 当前标签页已是目标页面，直接提取')
-
-                    # 启用页面事件监听
-                    try:
-                        send_cdp(10, 'Page.enable')
-                    except Exception:
-                        pass
 
                     # 等待页面加载事件（最多等待15秒；复用已打开标签页时跳过等待）
                     load_event_detected = not need_navigate
@@ -8429,9 +9709,10 @@ class ScraplingGrabberGUI:
                         # 检测到加载事件后，额外等待2秒确保动态内容加载
                         time.sleep(2)
 
-                    # 多次滚动页面，触发懒加载图片
+                    # 多次滚动页面，触发懒加载图片（pixiv 作品页原图走接口，无需多轮滚动）
                     try:
-                        for scroll_round in range(3):
+                        _scroll_rounds = 1 if pixiv_artwork_id(url) else 3
+                        for scroll_round in range(_scroll_rounds):
                             # 滚动到页面底部
                             send_cdp(2 + scroll_round * 2, 'Runtime.evaluate', {
                                 'expression': 'window.scrollTo(0, document.body.scrollHeight)',
@@ -8548,6 +9829,45 @@ class ScraplingGrabberGUI:
                             pass
                         if self._cdp_direct_urls:
                             self._log('CDP直读原图: 从渲染页面提取到 %d 个图片地址（srcset/data-*）' % len(self._cdp_direct_urls))
+                        # ===== v4.2.25：pixiv 作品页专用取图 =====
+                        # DOM 直读在 pixiv 上会把头像/推荐位/表情/浏览器扩展图标全收进来
+                        # （实测一帖 60 张，真作品只有 2 张，其余是 1~10KB 的站点杂物）。
+                        # 作品页自带接口 /ajax/illust/<id>/pages 直接返回每一页的 original 原图地址，
+                        # 在已登录的调试浏览器里 fetch 即可（R-18 也能拿到）。拿不到再退回 DOM 过滤。
+                        _px_id = pixiv_artwork_id(url)
+                        if _px_id:
+                            _px_ok = False
+                            try:
+                                _px_js = (
+                                    "(async function(){try{"
+                                    "var r=await fetch('/ajax/illust/%s/pages?lang=zh',{credentials:'include'});"
+                                    "var j=await r.json();"
+                                    "if(!j||j.error) return [];"
+                                    "return (j.body||[]).map(function(p){return p&&p.urls&&(p.urls.original||p.urls.regular);}).filter(Boolean);"
+                                    "}catch(e){return [];}})()" % _px_id
+                                )
+                                _pxev = send_cdp(205, 'Runtime.evaluate', {
+                                    'expression': _px_js, 'awaitPromise': True, 'returnByValue': True})
+                                _pxlist = _pxev.get('result', {}).get('result', {}).get('value') or []
+                                _pxlist = [u for u in _pxlist if isinstance(u, str) and u.startswith('http')]
+                                if _pxlist:
+                                    self._cdp_direct_urls = _pxlist
+                                    _px_ok = True
+                                    self._log('Pixiv 原图: 作品 %s 共 %d 页（ajax/illust/pages 的 original 地址）'
+                                              % (_px_id, len(_pxlist)))
+                            except Exception as _pxe:
+                                self._log('Pixiv 原图接口出错(%s)，改用 DOM 过滤' % str(_pxe)[:60])
+                            if not _px_ok:
+                                _pxdom = [u for u in self._cdp_direct_urls
+                                          if 'pximg.net' in u and re.search(r'/%s_p\d+' % _px_id, u)]
+                                if _pxdom:
+                                    self._cdp_direct_urls = _pxdom
+                                    _px_ok = True
+                                    self._log('Pixiv 原图: 接口没给，从 DOM 过滤出 %d 张本作品图（作品 %s）'
+                                              % (len(_pxdom), _px_id))
+                            if not _px_ok:
+                                self._cdp_direct_urls = []
+                                self._log('Pixiv 原图: 作品 %s 没取到任何图（可能作品已删/需登录/受限）' % _px_id)
                         # ===== 站内翻页：拼 /N.html 逐页访问，合并去重（v3.1.15 起受「页码」约束）=====
                         # 上限 = 「页码」终止页（填了才生效）与「最多页」取小；页码终止留空则只受「最多页」控制。
                         # page_follow=False（全站模式抓列表页）时本层不翻 —— 那层的翻页由外层循环按页码负责，
@@ -8555,6 +9875,10 @@ class ScraplingGrabberGUI:
                         try:
                             if not page_follow:
                                 self._log('站内翻页: 本层不翻（列表页翻页由外层循环按「页码」负责）')
+                            elif pixiv_artwork_id(url):
+                                # v4.2.25：pixiv 作品是单页 SPA，多图由上面的原图接口一次取全；
+                                # 拼 /2#pics 只会拿到 404 页，每帖白等 30 秒以上
+                                self._log('帖子翻页: pixiv 作品为单页（多图已由原图接口取全）→ 跳过帖内翻页')
                             elif not (getattr(self, 'post_page_var', None) and self.post_page_var.get()):
                                 # v3.1.34：以前这里什么都不打，用户只看到"只抓了第一页"却不知原因
                                 self._log('帖子翻页: 未勾选 → 本帖只抓第 1 页'
@@ -8764,6 +10088,8 @@ class ScraplingGrabberGUI:
                         # ===== 视频轮播：点"下一个"收集同页多个视频（3/3 这种看图器）=====
                         try:
                             for _v in range(10):
+                                if pixiv_artwork_id(url):
+                                    break   # v4.2.25：pixiv 作品页没有「下一个」轮播，别乱点页面元素
                                 # 点"下一个"按钮
                                 send_cdp(300 + _v, 'Runtime.evaluate', {'expression': "(function(){var bs=document.querySelectorAll('a,button,div,span');for(var i=0;i<bs.length;i++){var t=(bs[i].textContent||'').trim();if(t.indexOf('下一个')>=0&&t.length<12){bs[i].click();return true;}}return false;})()"})
                                 time.sleep(2)
@@ -8944,6 +10270,64 @@ class ScraplingGrabberGUI:
             _pt = _tm.group(1).strip() if _tm else ''
         except Exception:
             _pt = ''
+        # ===== v4.2.14：登录墙识别 =====
+        # vipzpt.com 这类站整站都要登录：任何路径都 302 到 /user/login.php，回 200 的登录页。
+        # 以前会一路走成「识别 0 个帖子 / 0 张图 → 建 untitled 空目录」，看起来像规则不匹配。
+        try:
+            _final = str(getattr(resp, 'url', '') or '')
+        except Exception:
+            _final = ''
+        try:
+            _has_pw = bool(re.search(r'<input[^>]+type\s*=\s*["\']?password', html or '', re.I))
+            _login_url = bool(re.search(r'/(?:user/)?(?:login|signin|sign_in|passport)(?:\.php|\.html|/|$)',
+                                        _final or url, re.I))
+            _login_title = bool(re.search(r'登录|登陆|login|sign\s*in', _pt or '', re.I))
+            if _has_pw and (_login_url or _login_title):
+                # ===== v4.2.14：Cookie 过期自动续期 =====
+                # 用户只需要「在浏览器里登录过一次」：Cookie 存在配置里长期复用；
+                # 一旦站点把它作废（PHP session 到期 / 改了密码 / 换 IP 触发风控），
+                # 这里自动回浏览器 Cookie 库重新取一次并重试本页，不用手工再粘。
+                # 限制：同一次抓取里最多每 5 分钟续一次，且每页只重试一次（_auth_retry 防递归）。
+                try:
+                    import time as _tm2
+                    _now = _tm2.time()
+                except Exception:
+                    _now = 0.0
+                _last = getattr(self, '_auth_refresh_at', 0.0) or 0.0
+                if (not _auth_retry) and (_now - _last > 300):
+                    self._auth_refresh_at = _now
+                    _ck_new, _ua_new, _src_new = '', '', ''
+                    try:
+                        _ck_new, _ua_new, _src_new = self._auto_login_cookie(url, quiet=True)
+                    except Exception:
+                        _ck_new = ''
+                    if _ck_new and _ck_new != USER_COOKIE:
+                        set_user_cookie(_ck_new, url, ua=_ua_new)
+                        self.cfg['user_cookie'] = _ck_new
+                        self.cfg['user_cookie_url'] = url
+                        self.cfg['user_cookie_ua'] = _ua_new
+                        try:
+                            save_config(self.cfg)
+                        except Exception:
+                            pass
+                        self._log('登录态: 旧 Cookie 已被站点作废，已从%s自动续期 %d 个 → 重试本页'
+                                  % (_src_new or '浏览器', len(_ck_new.split('; '))))
+                        return self._fetch_page(url, timeout=timeout,
+                                                page_follow=page_follow, _auth_retry=1)
+                    elif _ck_new:
+                        self._log('登录态: 浏览器里的 Cookie 和当前这份一样，说明那边也已经退出登录了')
+                _hint = ('已配置登录 Cookie，但这个 Cookie 已被站点作废（或过期）。'
+                         '请重新在浏览器里登录一次，再点开始即可自动接上'
+                         if has_user_cookie() else
+                         '工具不代管账号密码：请先在浏览器里登录该站，再点「Cookie」按钮，'
+                         '粘贴 Cookie 值或整段「Copy as cURL」')
+                raise RuntimeError(
+                    '该页面需要登录（请求被跳到登录页：%s）。\n   %s'
+                    % ((_final or url)[:120], _hint))
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
         if looks_blocked(_pt, html or ''):
             raise RuntimeError(
                 '被站点拦截（标题「%s」，HTTP %s）→ 当前 TLS 通道: %s。'
@@ -9185,7 +10569,7 @@ class ScraplingGrabberGUI:
         try:
             no = len(self.task_tree.get_children()) + 1
             tid = self.task_tree.insert('', 'end', values=(
-                no, title or url, '0/0', '0/0', '0 KB/s', status, '', url))
+                no, title or url, '0/0', '0/0', '0 KB/s', status, '', url, time.strftime('%H:%M:%S')))
             self._live_task_id = tid
             try:
                 self.task_tree.see(tid)
@@ -9336,6 +10720,65 @@ class ScraplingGrabberGUI:
         except Exception:
             return False
 
+    def _debug_port_http_ok(self, timeout=3):
+        """直连 127.0.0.1:9222 做一次 HTTP 探测（不经过任何代理/环境变量）。
+        仅靠 socket connect 会被瞬时资源不足误判；HTTP 拿到 200 才算真可用。"""
+        import socket
+        try:
+            s = socket.create_connection(('127.0.0.1', 9222), timeout=timeout)
+            try:
+                s.settimeout(timeout)
+                s.sendall(b'GET /json/version HTTP/1.1\r\nHost: 127.0.0.1:9222\r\nConnection: close\r\n\r\n')
+                data = s.recv(256)
+            finally:
+                s.close()
+            return b'200' in data[:20]
+        except Exception:
+            return False
+
+    def _debug_browser_usable(self):
+        """调试浏览器是否可用：socket 通 或 HTTP 探测通，任一成立即算可用。"""
+        return self._is_debug_browser_running() or self._debug_port_http_ok()
+
+    # v4.2.26：类级锁 + 冷却时间 —— 全程序同一时刻最多只有一次真正的 Chrome 启动
+    _debug_launch_lock = None
+    _debug_launch_last = 0.0
+
+    def _ensure_debug_browser(self, wait_timeout=15):
+        """确保调试浏览器可用 —— 全程序唯一允许触发「启动调试浏览器」的入口。
+
+        v4.2.26：4 个抓取线程各自检测 9222、各自启动 Chrome，是「弹出一堆窗口」的根因。
+        这里用类级互斥锁 + 冷却时间把启动动作串行化：同一时刻最多只有一次真正的启动，
+        其余线程只等端口就绪，绝不重复拉起 Chrome。
+        """
+        import time, threading
+        cls = type(self)
+        if cls._debug_launch_lock is None:
+            cls._debug_launch_lock = threading.Lock()
+        if self._debug_browser_usable():
+            return True
+        # 冷却期内（刚启动过/刚失败过）只等，不再发起新的启动
+        if time.time() - getattr(cls, '_debug_launch_last', 0.0) < 20:
+            for _ in range(int(wait_timeout)):
+                time.sleep(1)
+                if self._debug_browser_usable():
+                    return True
+            return False
+        with cls._debug_launch_lock:
+            if self._debug_browser_usable():
+                return True
+            if time.time() - getattr(cls, '_debug_launch_last', 0.0) >= 20:
+                cls._debug_launch_last = time.time()
+                self._log('未检测到调试浏览器（9222端口），正在自动启动...')
+                self._launch_debug_browser()
+            for _ in range(int(wait_timeout)):
+                time.sleep(1)
+                if self._debug_browser_usable():
+                    return True
+            # 本轮没拉起来：重置冷却，避免其他线程/重试立刻又去启动 Chrome
+            cls._debug_launch_last = time.time()
+            return False
+
     def _debug_profile_dir(self):
         """调试浏览器专用的 user-data-dir（与日常 Chrome 隔离，否则 Chrome 136+ 调试端口不生效）"""
         return os.path.join(os.path.expanduser('~'), 'AppData', 'Local', 'WebGrabber', 'debug_profile')
@@ -9465,9 +10908,14 @@ class ScraplingGrabberGUI:
             )
             result = subprocess.run(
                 ['powershell', '-NoProfile', '-Command', ps],
-                timeout=15, capture_output=True
+                timeout=15, capture_output=True,
+                # v4.2.24: GUI 进程无控制台，不传 CREATE_NO_WINDOW 时 Win11 偶尔控制台宿主分配失败 → 0x800700e8
+                creationflags=subprocess.CREATE_NO_WINDOW
             )
-            self._log('已清理占用调试配置目录的残留Chrome进程')
+            if result.returncode != 0:
+                self._log('清理残留Chrome进程返回码=%s（可能没有残留，或清理失败）' % result.returncode)
+            else:
+                self._log('已清理占用调试配置目录的残留Chrome进程')
             return True
         except Exception as e:
             self._log('清理残留Chrome进程失败: %s' % e)
@@ -9505,6 +10953,11 @@ class ScraplingGrabberGUI:
         # （刚杀完进程时端口不会立刻空出来，直接启动新实例会因端口冲突起不来 → 又变成「没反应」）
         self._kill_stale_debug_browser()
         if not self._wait_debug_port_free():
+            # v4.2.26：端口还被占着（旧 Chrome 没杀掉）时绝不能再 Popen 一个 chrome.exe——
+            # 同 user-data-dir 的新进程会把请求转交给旧实例，等于在旧 Chrome 里再弹一个窗口。
+            if self._debug_port_http_ok() or self._is_debug_browser_running():
+                self._log('9222 端口仍在使用中（旧调试浏览器未关闭），不再重复启动，直接复用')
+                return
             self._log('9222 端口仍被其他程序占用，调试浏览器可能无法正常工作')
 
         # 使用独立的调试配置目录（Chrome 136+使用默认User Data目录时调试端口不生效）
@@ -9541,9 +10994,9 @@ class ScraplingGrabberGUI:
             # 系统代理（注册表 127.0.0.1:10819）按规则错误分流到了 jsdelivr 的 CDN，
             # 服务器回的是它自己的证书，域名对不上 → ERR_CERT_COMMON_NAME_INVALID。
             # 程序的直连通道 trust_env=False 本来就不吃这个代理，所以「直连能抓、浏览器打不开」。
-            # ① --no-proxy-server：让调试浏览器也走直连，从根上绕开错误分流；
+            # ① v4.2.23：去掉 --no-proxy-server，调试浏览器改走系统代理（否则整窗无法翻墙）；
+            #    原本 xchina01.com 的证书问题交给系统代理例外名单（ProxyOverride 加 xchina01.com）直连处理。
             # ② --ignore-certificate-errors：万一出口仍被中间人，至少不弹窗挡住导航。
-            '--no-proxy-server',
             '--ignore-certificate-errors',
             '--user-data-dir=%s' % user_data_dir,
         ]
@@ -9949,12 +11402,17 @@ class ScraplingGrabberGUI:
         self._timer_running = True
         self._update_timer()
 
-        # 清空任务列表
-        for item in self.task_tree.get_children():
-            self.task_tree.delete(item)
+        # v4.2.15：任务列表已在 _start_crawl()（主线程）清过一遍。
+        # 这里原本又 get_children()/delete() 一次 —— 那是工作线程直接改 Treeview，
+        # 属于典型的跨线程 Tk 调用，主线程忙时会抛 main thread is not in main loop，
+        # 而此处不在任何 try 里 → 整个抓取线程静默死掉，界面永远停在「运行中」。
+        # 清空动作本身是冗余的，直接删掉。
         # v3.1.50：上一轮的「活任务」指针一并清掉
         self._live_task_id = None
-        self._tl_task(clear=True)
+        try:
+            self._tl_task(clear=True)
+        except Exception:
+            pass
 
         if grab_mode == '全站':
             self._crawl_whole_site(url, save_dir, max_threads, timeout, post_range, min_size)
@@ -9963,7 +11421,13 @@ class ScraplingGrabberGUI:
 
         # 停止计时器
         self._timer_running = False
-        self._finish_crawl()
+        # v4.2.15：_finish_crawl 会改按钮状态、读 Tk 变量、挂 after 接续队列，
+        # 这些都必须回主线程做。工作线程直接把 Tcl 命令打进去同样会抛那个 RuntimeError，
+        # 一旦抛在 is_running=False 之后，队列就永远不接续了。
+        try:
+            self.root.after(0, self._finish_crawl)
+        except Exception:
+            self._finish_crawl()
 
     def _update_timer(self):
         """更新计时器"""
@@ -10099,7 +11563,7 @@ class ScraplingGrabberGUI:
                 return img_urls
             # CDP 模式：_fetch_page 内部已按 post_page_var 翻过页，避免翻两遍
             try:
-                if self.render_mode_var.get() == '浏览器模式(CDP)':
+                if self._rp('render_mode_var', '') == '浏览器模式(CDP)':
                     return img_urls
             except Exception:
                 pass
@@ -10709,10 +12173,619 @@ class ScraplingGrabberGUI:
         except Exception:
             return None
 
+    # ===== 2026-12-06：mzitu.click「颜值即正义」专用通道 =====
+    def _mz_get_json(self, api_url, timeout=20):
+        """取一个 JSON 接口，返回响应文本；HTTP 错误抛异常。
+
+        走模块级 http_get：自带按主机限速、代理回退、Cookie 作用域，
+        并且优先用 curl_cffi 的 Chrome TLS 指纹（这个站的 nginx 按 TLS 特征分流，
+        裸 requests 会被回 400）。
+        """
+        r = http_get(api_url, headers=dict(BROWSER_HEADERS),
+                     timeout=timeout, referer='https://mzitu.click/')
+        if r is None:
+            raise RuntimeError('空响应')
+        code = int(getattr(r, 'status_code', 0) or 0)
+        txt = getattr(r, 'text', '') or ''
+        if code >= 400:
+            raise RuntimeError('HTTP %d: %s' % (code, txt[:140]))
+        if not txt.strip():
+            raise RuntimeError('响应为空')
+        return txt
+
+    # ===== 2026-12-07 亚色图库 yase.im =====
+    def _yase_get(self, page_url, timeout=20):
+        """取一个 HTML 页面，返回文本；HTTP 错误抛异常。
+
+        走模块级 http_get：自带按主机限速、代理回退、Cookie 作用域，
+        优先 curl_cffi 的 Chrome TLS 指纹。
+        """
+        r = http_get(page_url, headers=dict(BROWSER_HEADERS),
+                     timeout=timeout, referer='https://yase.im/')
+        if r is None:
+            raise RuntimeError('空响应')
+        code = int(getattr(r, 'status_code', 0) or 0)
+        txt = getattr(r, 'text', '') or ''
+        if code >= 400:
+            raise RuntimeError('HTTP %d: %s' % (code, txt[:140]))
+        if not txt.strip():
+            raise RuntimeError('响应为空')
+        return txt
+
+    def _yase_album_photos(self, album_url, timeout=20, limit=None):
+        """逐页取一套图的正图，最多 limit 张（None = 读配置，默认 0 即不限）。
+
+        为什么必须逐页：这个站一套图能到 160+ 张，分 17 页，每页 10 张。
+        limit 只是可选的截断开关（配置 _limits.yase），默认 0 = 整套全抓。
+        为什么要挑 img：详情页里除了正图，还有 12 张「相关推荐」缩略图，
+        它们是别的套的封面 —— 不挑就会抓一半别人的图（用户原话「好多都不是的」）。
+
+        返回 (标题, [图片地址])。
+        """
+        sr = _site_rules
+        if limit is None:
+            try:
+                limit = sr.site_photo_cap('yase', sr.site_cap_default('yase'))
+            except Exception:
+                limit = getattr(sr, 'YASE_MAX_PHOTOS', 0)
+        title = ''
+        out = []
+        seen = set()
+        page, maxp = 1, 1
+        while page <= maxp:
+            if self.stop_flag.is_set():
+                break
+            u = album_url if page == 1 else sr.yase_page_url(album_url, page)
+            txt, last = None, None
+            for att in range(1, 4):
+                if self.stop_flag.is_set():
+                    break
+                try:
+                    txt = self._yase_get(u, timeout)
+                    break
+                except Exception as e:
+                    last = e
+                    self._log('    第 %d 页第 %d 次抓取失败: %s'
+                              % (page, att, str(e)[:100]))
+                    if att < 3:
+                        time.sleep(1.2 * att)
+            if txt is None:
+                self._log('    第 %d 页连续 3 次抓不到（%s），这套先到此为止'
+                          % (page, str(last)[:80]))
+                break
+            A = sr.yase_parse_album(txt, page)
+            if page == 1:
+                title = A['title']
+                maxp = A['max_page'] or 1
+                self._log('    共 %d 页，本页正图 %d 张（推荐位已排除）'
+                          % (maxp, A['count']))
+            _new = 0
+            for u2 in A['images']:
+                if u2 in seen:
+                    continue
+                seen.add(u2)
+                out.append(u2)
+                _new += 1
+                if limit and len(out) >= limit:
+                    break
+            self._log('    第 %d/%d 页 +%d 张（累计 %d%s）'
+                      % (page, maxp, _new, len(out),
+                         '，已达上限 %d 张' % limit if limit and len(out) >= limit else ''))
+            if limit and len(out) >= limit:
+                break
+            if page > 1 and _new == 0:
+                self._log('    第 %d 页没有新图，停止翻页' % page)
+                break
+            page += 1
+        return title, (out[:limit] if limit else out)
+
+    def _crawl_yase(self, url, save_dir, max_threads, timeout, post_range, min_size,
+                    single_batch=False):
+        """亚色图库全站抓取：翻列表 → 逐套取正图（默认整套全抓）→ 下载。
+
+        为什么单独一条通道：详情页混着 12 张「相关推荐」缩略图，通用提取会把它们
+        当本套图抓下来（用户看到的「好多都不是的」）。专用通道能按 class 精确挑正图，
+        并且能逐页翻到最后一页 —— 通用流程只能整页整页地抓、还会混进推荐位。
+
+        single_batch=True：单页模式，只取第一批列表。
+        """
+        sr = _site_rules
+        if sr is None:
+            self._log('站点规则模块未加载，无法抓 yase')
+            return
+        try:
+            cap = sr.site_photo_cap('yase', sr.site_cap_default('yase'))
+        except Exception:
+            cap = getattr(sr, 'YASE_MAX_PHOTOS', 0)
+        range_start, range_end = self._post_range_values()
+        page_start, page_end = self._page_range_values()
+        if single_batch:
+            page_start, page_end = 1, 1
+            _web_on = True
+        else:
+            try:
+                _web_on = bool(self.web_page_var.get())
+            except Exception:
+                _web_on = True
+
+        aid0 = sr.yase_album_id(url)
+        if aid0:
+            _max_batches = 1
+            self._log('起始网址是套图详情页（%s）→ 只抓这一套' % aid0[:8])
+        elif not _web_on:
+            _max_batches = max(1, page_start)
+            self._log('网页翻页: 未勾选 → 只取列表第 %d 批' % page_start)
+        elif page_end > 0:
+            _max_batches = max(page_end, page_start)
+            self._log('网页翻页: 第 %d-%d 批' % (page_start, _max_batches))
+        else:
+            _max_batches = 9999
+            self._log('网页翻页: 从第 %d 批翻到底（没有下一页就停）' % page_start)
+        self._log('每套最多抓 %s 张（配置 _limits.yase，0 = 不限）'
+                  % (cap if cap else '不限'))
+
+        _inc_on = bool(getattr(self, 'incremental_var', None) and self.incremental_var.get()
+                       and not (getattr(self, 'force_rescan_var', None) and self.force_rescan_var.get()))
+        _done_urls = self._load_progress(save_dir) if _inc_on else set()
+        completed_urls = set(_done_urls)
+        if _done_urls:
+            self._log('增量追平已启用：库内已有 %d 个完成记录' % len(_done_urls))
+        if getattr(self, 'force_rescan_var', None) and self.force_rescan_var.get():
+            self._log('强制重扫: 不跳过已完成的套图，重新抓取全部')
+
+        self._live_status(progress='列表第 %d 批' % page_start, status='识别列表')
+
+        # ---------- 1) 翻列表 ----------
+        items, seen_ids = [], set()
+        if aid0:
+            items = [{'url': url, 'id': aid0, 'title': ''}]
+        else:
+            batch = 0
+            while batch < _max_batches:
+                if self.stop_flag.is_set():
+                    self._log('已停止')
+                    return
+                batch += 1
+                u = sr.yase_list_url(url, batch)
+                self._log('正在分析第 %d 批: %s' % (batch, u))
+                txt, last = None, None
+                for att in range(1, 4):
+                    if self.stop_flag.is_set():
+                        break
+                    try:
+                        txt = self._yase_get(u, timeout)
+                        break
+                    except Exception as e:
+                        last = e
+                        self._log('  第 %d 批第 %d 次抓取失败: %s'
+                                  % (batch, att, str(e)[:110]))
+                        if att < 3:
+                            time.sleep(1.5 * att)
+                if txt is None:
+                    self._log('  第 %d 批连续 3 次失败（%s），停止翻页'
+                              % (batch, str(last)[:90]))
+                    break
+                L = sr.yase_parse_list(txt)
+                if not L['items']:
+                    self._log('  第 %d 批 0 套，停止翻页' % batch)
+                    break
+                if batch >= page_start:
+                    _new = 0
+                    for it in L['items']:
+                        if it['id'] in seen_ids:
+                            continue
+                        seen_ids.add(it['id'])
+                        items.append(it)
+                        _new += 1
+                    self._log('  本批 %d 套（新增 %d，累计 %d）'
+                              % (len(L['items']), _new, len(items)))
+                    self._live_status(progress='列表第 %d 批' % batch,
+                                      status='识别列表（已收 %d）' % len(items))
+                else:
+                    self._log('  本批 %d 套（第 %d 批在起始页之前，跳过）'
+                              % (len(L['items']), batch))
+                if post_range and len(items) >= post_range:
+                    self._log('  已收集 %d 套，达到「范围」上限，停止翻页' % len(items))
+                    break
+                if L['max_page'] and batch >= L['max_page']:
+                    self._log('  已到列表最后一页（第 %d 页）' % L['max_page'])
+                    break
+
+        if not items:
+            self._log('没有取到任何套图：确认 https://yase.im/ 能正常打开、'
+                      '以及「网页翻页」起始页没有超过列表实际批数')
+            self._live_status(status='无套图')
+            return
+
+        # ---------- 2) 按范围切片 ----------
+        picked = items[range_start:(range_end if range_end and range_end > 0 else None)]
+        if not picked:
+            self._log('范围第 %d-%d 套超出本次识别到的 %d 套，没有可抓的'
+                      % (range_start + 1, range_end or len(items), len(items)))
+            self._live_status(progress='0', status='范围越界')
+            return
+        self._log('本次共 %d 套，按范围取 %d 套' % (len(items), len(picked)))
+
+        # ---------- 3) 增量过滤 ----------
+        todo, skipped_inc = [], 0
+        for it in picked:
+            if _inc_on and sr.yase_post_key(it['id']) in _done_urls:
+                skipped_inc += 1
+                continue
+            todo.append(it)
+        if skipped_inc:
+            self._log('增量扫描跳过 %d 套（已完成）' % skipped_inc)
+        if not todo:
+            self._log('识别到 %d 套，均已抓过（增量扫描跳过 %d 套）。要重抓请勾选「强制重扫」。'
+                      % (len(picked), skipped_inc))
+            self._live_status(progress='已收 %d' % len(picked), status='已跳过（增量）')
+            return
+
+        # ---------- 4) 建任务行 ----------
+        self._drop_live_task()
+        task_ids = []
+        for i, it in enumerate(todo):
+            tkey = sr.yase_post_key(it['id'])
+            tid = self.task_tree.insert('', 'end', values=(
+                i + 1, it.get('title') or tkey, '0/0', '0/0', '0 KB/s', '等待', '',
+                tkey, time.strftime('%H:%M:%S')))
+            task_ids.append(tid)
+        self._update_task_stat()
+        self._log('任务列表添加完成，共 %d 个任务' % len(task_ids))
+
+        # ---------- 5) 逐套抓正图 + 下载（串行）----------
+        success_count = 0
+        fail_count = 0
+        failed_items = []
+        for it, task_id in zip(todo, task_ids):
+            if self.stop_flag.is_set():
+                self._log('已停止')
+                break
+            aid = it['id']
+            self._update_task(task_id, status='抓取中', progress='0/%s' % (cap or '?'))
+            self._log('  [%s] %s' % (aid[:8], it.get('title') or ''))
+            try:
+                title, imgs = self._yase_album_photos(it['url'], timeout)
+            except Exception as e:
+                self._log('  [%s] 取图异常: %s' % (aid[:8], str(e)[:120]))
+                title, imgs = '', []
+            if not imgs:
+                self._log('  [%s] 一张正图都没取到，记为失败待复查' % aid[:8])
+                self._update_task(task_id, status='失败')
+                fail_count += 1
+                failed_items.append((it['url'], '没取到正图'))
+                continue
+
+            folder = sr.yase_folder_name(title or it.get('title') or '未命名套图')
+            self._update_task(task_id, title=folder)
+            post_dir = self._post_dir(save_dir, '', it['url'], folder, 'yase.im')
+            try:
+                os.makedirs(post_dir, exist_ok=True)
+            except Exception as e:
+                self._log('  [%s] 建目录失败: %s' % (aid[:8], str(e)[:90]))
+                self._update_task(task_id, status='失败')
+                fail_count += 1
+                failed_items.append((it['url'], '建目录失败'))
+                continue
+            self._update_task(task_id, save_dir=post_dir)
+            self._log('  [%s] → %s（本次 %d 张）' % (aid[:8], post_dir, len(imgs)))
+
+            ok, bad, skip = self._download_image_list(
+                imgs, post_dir, max_threads, min_size, task_id,
+                referer=it['url'])
+
+            # 口径：按「本次计划张数」核对，不是站点总数 —— 用户限了 46 张，
+            # 按 170 张核对会永远判「不完整」并反复重抓。
+            _decl = len(imgs)
+            _have = self._count_album_files(post_dir) or ok
+            if bad == 0 and skip == 0:
+                self._update_task(task_id, status='完成')
+            elif bad == 0:
+                self._update_task(task_id, status='完成(跳过%d张)' % skip)
+            elif ok > 0:
+                self._update_task(task_id, status='部分失败')
+            else:
+                self._update_task(task_id, status='失败')
+
+            if _decl and _have + 2 < _decl:
+                self._update_task(task_id, status='不完整(%d/%d)' % (_have, _decl))
+                self._log('  [%s] 只收到 %d / %d 张 → 不记「已完成」，下轮增量自动补抓'
+                          % (aid[:8], _have, _decl))
+            elif ok > 0:
+                self._mark_post_completed(save_dir, sr.yase_post_key(aid), completed_urls)
+
+            if ok:
+                success_count += 1
+            else:
+                fail_count += 1
+                failed_items.append((it['url'], '一张都没下到'))
+
+        try:
+            self._save_progress(save_dir, completed_urls)
+        except Exception:
+            pass
+
+        self._log('yase 抓取完成: 成功 %d, 失败 %d' % (success_count, fail_count))
+        if failed_items:
+            self._log('失败清单（共 %d 个，可直接点「重试失败」）：' % len(failed_items))
+            for u, why in failed_items[:30]:
+                self._log('  %s  ← %s' % (u, why))
+            if len(failed_items) > 30:
+                self._log('  …… 其余 %d 个见上方逐条日志' % (len(failed_items) - 30))
+
+    def _crawl_mzitu(self, url, save_dir, max_threads, timeout, post_range, min_size,
+                     single_batch=False):
+        """mzitu 全站抓取：只走 /api/groups 系列 JSON 接口。
+
+        为什么不能复用通用流程：这个站的列表页里**一个 <a href> 都没有** ——
+        卡片是 <article class="group-card" data-group-id="283"> + 一个 <button>，
+        详情走弹窗 XHR。通用流程会「识别到 0 个帖子链接 → 回退单页抓取」，
+        最后只存下一张首页封面，用户看到的就是「抓到标题抓不到内容」。
+
+        single_batch=True：单页模式，只取第一批列表（不看「网页翻页」开关）。
+        """
+        sr = _site_rules
+        if sr is None:
+            self._log('站点规则模块未加载，无法抓 mzitu')
+            return
+        range_start, range_end = self._post_range_values()
+        page_start, page_end = self._page_range_values()
+        if single_batch:
+            page_start, page_end = 1, 1
+            _web_on = True
+        else:
+            try:
+                _web_on = bool(self.web_page_var.get())
+            except Exception:
+                _web_on = True
+        if not _web_on:
+            _max_batches = max(1, page_start)
+            self._log('网页翻页: 未勾选 → 只取列表第 %d 批（每批 %d 组）'
+                      % (page_start, sr.MZ_LIMIT_MAX))
+        elif page_end > 0:
+            _max_batches = max(page_end, page_start)
+            self._log('网页翻页: 第 %d-%d 批（每批 %d 组）'
+                      % (page_start, _max_batches, sr.MZ_LIMIT_MAX))
+        else:
+            _max_batches = 9999
+            self._log('网页翻页: 从第 %d 批翻到底（接口 has_more=false 就停）' % page_start)
+
+        _inc_on = bool(getattr(self, 'incremental_var', None) and self.incremental_var.get()
+                       and not (getattr(self, 'force_rescan_var', None) and self.force_rescan_var.get()))
+        _done_urls = self._load_progress(save_dir) if _inc_on else set()
+        completed_urls = set(_done_urls)
+        if _done_urls:
+            self._log('增量追平已启用：库内已有 %d 个完成记录' % len(_done_urls))
+        if getattr(self, 'force_rescan_var', None) and self.force_rescan_var.get():
+            self._log('强制重扫: 不跳过已完成的图组，重新抓取全部')
+
+        self._live_status(progress='列表第 %d 批' % page_start, status='识别列表')
+
+        # ---------- 1) 翻接口列表 ----------
+        groups = []
+        seen = set()
+        cursor = ''
+        batch = 0
+        while batch < _max_batches:
+            if self.stop_flag.is_set():
+                self._log('已停止')
+                return
+            batch += 1
+            api = sr.mz_list_url(url, limit=sr.MZ_LIMIT_MAX, cursor=cursor)
+            self._log('正在分析第 %d 批: %s' % (batch, api))
+            txt = None
+            _last = None
+            for _att in range(1, 4):
+                try:
+                    txt = self._mz_get_json(api, timeout)
+                    break
+                except Exception as e:
+                    _last = e
+                    self._log('  第 %d 批第 %d 次抓取失败: %s' % (batch, _att, str(e)[:110]))
+                    if _att < 3:
+                        time.sleep(1.5 * _att)
+            if txt is None:
+                self._log('  第 %d 批连续 3 次失败（%s），停止翻页' % (batch, str(_last)[:90]))
+                break
+            L = sr.mz_parse_list(txt)
+            items = [it for it in L['items'] if it.get('id')]
+            if not items:
+                self._log('  第 %d 批接口返回 0 组，停止翻页' % batch)
+                break
+            if batch >= page_start:
+                _new = 0
+                for it in items:
+                    if it['id'] in seen:
+                        continue
+                    seen.add(it['id'])
+                    groups.append(it)
+                    _new += 1
+                self._log('  本批 %d 组（新增 %d，累计 %d）' % (len(items), _new, len(groups)))
+                self._live_status(progress='列表第 %d 批' % batch,
+                                  status='识别列表（已收 %d）' % len(groups))
+            else:
+                self._log('  本批 %d 组（第 %d 批在起始页之前，仅用于推进游标）'
+                          % (len(items), batch))
+            cursor = L.get('next_cursor') or ''
+            if not L.get('has_more') or not cursor:
+                self._log('  接口已到末尾（has_more=%s）' % L.get('has_more'))
+                break
+            if post_range and len(groups) >= post_range:
+                self._log('  已收集 %d 组，达到「范围」上限，停止翻页' % len(groups))
+                break
+
+        if not groups:
+            self._log('没有取到任何图组：确认 https://mzitu.click/ 能正常打开、'
+                      '以及「网页翻页」起始页没有超过列表实际批数')
+            self._live_status(status='无图组')
+            return
+
+        # ---------- 2) 按范围切片 ----------
+        picked = groups[range_start:(range_end if range_end and range_end > 0 else None)]
+        if not picked:
+            self._log('范围第 %d-%d 组超出本次识别到的 %d 组，没有可抓的（未回退单页）'
+                      % (range_start + 1, range_end or len(groups), len(groups)))
+            self._live_status(progress='0', status='范围越界')
+            return
+        self._log('本次共 %d 组，按范围取 %d 组' % (len(groups), len(picked)))
+
+        # ---------- 3) 增量过滤 ----------
+        todo, skipped_inc = [], 0
+        for it in picked:
+            if _inc_on and sr.mz_post_key(it['id']) in _done_urls:
+                skipped_inc += 1
+                continue
+            todo.append(it)
+        if skipped_inc:
+            self._log('增量扫描跳过 %d 组（已完成）' % skipped_inc)
+        if not todo:
+            self._log('识别到 %d 组，均已抓过（增量扫描跳过 %d 组）。要重抓请勾选「强制重扫」。'
+                      % (len(picked), skipped_inc))
+            self._live_status(progress='已收 %d' % len(picked), status='已跳过（增量）')
+            return
+
+        # ---------- 4) 建任务行 ----------
+        self._drop_live_task()
+        task_ids = []
+        for i, it in enumerate(todo):
+            tkey = sr.mz_post_key(it['id'])
+            tid = self.task_tree.insert('', 'end', values=(
+                i + 1, tkey, '0/0', '0/0', '0 KB/s', '等待', '', tkey, time.strftime('%H:%M:%S')))
+            task_ids.append(tid)
+        self._update_task_stat()
+        self._log('任务列表添加完成，共 %d 个任务' % len(task_ids))
+
+        # ---------- 5) 逐组抓详情 + 下载（串行，避免把站点惹毛）----------
+        success_count = 0
+        fail_count = 0
+        failed_items = []
+        for it, task_id in zip(todo, task_ids):
+            if self.stop_flag.is_set():
+                self._log('已停止')
+                break
+            gid = it['id']
+            api = sr.mz_group_api(gid)
+            self._update_task(task_id, status='抓取中',
+                              progress='0/%d' % int(it.get('image_count') or 0))
+            txt = None
+            _last = None
+            for _att in range(1, 4):
+                if self.stop_flag.is_set():
+                    break
+                try:
+                    txt = self._mz_get_json(api, timeout)
+                    break
+                except Exception as e:
+                    _last = e
+                    self._log('  [%s] 第 %d 次抓详情失败: %s' % (gid, _att, str(e)[:110]))
+                    if _att < 3:
+                        time.sleep(1.5 * _att)
+            if txt is None:
+                self._log('  [%s] 连续 3 次抓不到详情，记为失败: %s' % (gid, str(_last)[:90]))
+                self._update_task(task_id, status='失败')
+                fail_count += 1
+                failed_items.append((api, '详情接口连续失败'))
+                continue
+
+            g = sr.mz_parse_group(txt)
+            if not g['id']:
+                self._log('  [%s] 接口返回的不是图组数据: %s' % (gid, txt[:120]))
+                self._update_task(task_id, status='失败')
+                fail_count += 1
+                failed_items.append((api, '返回数据异常'))
+                continue
+            if not g['images']:
+                self._log('  [%s] 接口里没有图片（image_count=%s）'
+                          % (gid, g['image_count']))
+                self._update_task(task_id, status='无图片(需复查)')
+                fail_count += 1
+                failed_items.append((api, '接口无图片'))
+                continue
+
+            folder = sr.mz_folder_name(g['id'], g['nickname'],
+                                       g['image_count'], g['published_at'])
+            self._update_task(task_id, title=folder)
+            post_dir = self._post_dir(save_dir, txt, api, folder, 'mzitu.click')
+            try:
+                os.makedirs(post_dir, exist_ok=True)
+            except Exception as e:
+                self._log('  [%s] 建目录失败: %s' % (gid, str(e)[:90]))
+                self._update_task(task_id, status='失败')
+                fail_count += 1
+                failed_items.append((api, '建目录失败'))
+                continue
+            self._update_task(task_id, save_dir=post_dir)
+            self._log('  [%s] %s → %s（%d 张）'
+                      % (gid, g['nickname'] or '未知模特', post_dir, len(g['images'])))
+
+            ok, bad, skip = self._download_image_list(
+                g['images'], post_dir, max_threads, min_size, task_id,
+                referer='https://mzitu.click/')
+
+            # 收齐才记「已完成」（与 v4.2.15 同一口径：按声明张数核对目录真实文件数）
+            _decl = int(g['image_count'] or len(g['images']))
+            _have = self._count_album_files(post_dir) or ok
+            if bad == 0 and skip == 0:
+                self._update_task(task_id, status='完成')
+            elif bad == 0:
+                self._update_task(task_id, status='完成(跳过%d张)' % skip)
+            elif ok > 0:
+                self._update_task(task_id, status='部分失败')
+            else:
+                self._update_task(task_id, status='失败')
+
+            if _decl and _have + 2 < _decl:
+                self._update_task(task_id, status='不完整(%d/%dP)' % (_have, _decl))
+                self._log('  [%s] 只收到 %d / 声明 %dP → 不记「已完成」，下轮增量自动补抓'
+                          % (gid, _have, _decl))
+            elif ok > 0:
+                self._mark_post_completed(save_dir, api, completed_urls)
+
+            if ok:
+                success_count += 1
+            else:
+                fail_count += 1
+                failed_items.append((api, '一张都没下到'))
+
+        try:
+            self._save_progress(save_dir, completed_urls)
+        except Exception:
+            pass
+
+        self._log('mzitu 抓取完成: 成功 %d, 失败 %d' % (success_count, fail_count))
+        if failed_items:
+            self._log('失败清单（共 %d 个，可直接点「重试失败」）：' % len(failed_items))
+            for u, why in failed_items[:30]:
+                self._log('  %s  ← %s' % (u, why))
+            if len(failed_items) > 30:
+                self._log('  …… 其余 %d 个见上方逐条日志' % (len(failed_items) - 30))
+
     def _crawl_whole_site(self, url, save_dir, max_threads, timeout, post_range, min_size):
         """全站抓取：列表页翻页+进详情页抓取"""
         from urllib.parse import urlparse
         domain = urlparse(url).netloc.replace('www.', '')
+
+        # 2026-12-06：mzitu 是纯 JSON 接口站（列表页无任何 <a href>），整条链路单独走
+        try:
+            if _site_rules is not None and _site_rules.site_of(url) == 'mzitu':
+                self._log('识别为 mzitu（颜值即正义）→ 走 JSON 接口通道')
+                self._crawl_mzitu(url, save_dir, max_threads, timeout, post_range, min_size)
+                return
+        except Exception as _mz_e:
+            self._log('mzitu 专用通道异常，回退通用流程: %s' % str(_mz_e)[:120])
+
+        # 2026-12-07：亚色图库详情页混着 12 张「相关推荐」缩略图（别的套的封面），
+        # 通用提取会把它们当本套图抓下来 → 必须走专用通道只认正图。
+        try:
+            if _site_rules is not None and _site_rules.site_of(url) == 'yase':
+                _cap_now = _site_rules.site_photo_cap(
+                    'yase', _site_rules.site_cap_default('yase'))
+                self._log('识别为 yase（亚色图库）→ 走专用通道（只抓正图，每套 %s）'
+                          % ('上限 %d 张' % _cap_now if _cap_now else '全抓'))
+                self._crawl_yase(url, save_dir, max_threads, timeout, post_range, min_size)
+                return
+        except Exception as _ys_e:
+            self._log('yase 专用通道异常，回退通用流程: %s' % str(_ys_e)[:120])
 
         # v3.1.50：翻列表页这段时间以前任务列表是空的（真实任务要等全部帖子收完才入表），
         # 用户看到「共0个」以为没启动。先给这一轮一个占位行，翻页过程实时更新。
@@ -11091,8 +13164,8 @@ class ScraplingGrabberGUI:
         self._log('开始添加任务到任务列表（共 %d 个）...' % len(post_links))
         task_ids = []
         for i, post_url in enumerate(post_links):
-            task_id = self.task_tree.insert('', 'end', values=(i + 1, post_url, '0/0', '0/0',
-                                                               '0 KB/s', '等待', '', post_url))
+            task_id = self.task_tree.insert('', 'end', values=(
+                i + 1, post_url, '0/0', '0/0', '0 KB/s', '等待', '', post_url, time.strftime('%H:%M:%S')))
             task_ids.append(task_id)
         self._log('任务列表添加完成，共 %d 个任务' % len(task_ids))
         # 更新任务统计
@@ -11154,6 +13227,10 @@ class ScraplingGrabberGUI:
                     pass
                 import re
                 title = re.sub(r'[\\/:*?"<>|]', '_', title)
+                # v4.2.25：pixiv 标题形如「作品名 - 作者名 的插画 - pixiv」，目录/任务行只留作品名
+                if pixiv_artwork_id(post_url):
+                    title = re.sub(r'\s*[-–—]\s*pixiv\s*$', '', title, flags=re.I)
+                    title = re.sub(r'\s*[-–—]\s*[^-]+的(?:插画|插畫|插圖|漫画|漫畫|小说|小説)\s*$', '', title)
                 title = title[:80] if title else 'untitled'
 
                 # ===== v4.0.1：整页是「页面不存在 / 404」就跳过这一条 =====
@@ -11291,9 +13368,33 @@ class ScraplingGrabberGUI:
                         self._update_task(task_id, status='部分失败')
                     else:
                         self._update_task(task_id, status='失败')
-                    # 标记帖子为已完成（增量扫描）；翻页中断的不算
+                    # ===== v4.2.15：收齐才记「已完成」=====
+                    # 旧逻辑 `success > 0` 就记完成。于是一套 47P 只下到 1 张也算「完成」，
+                    # 下次增量扫描直接跳过 —— 残缺目录永远补不回来。
+                    # 现场：TU\vipzpt.com\未识别模特\极品白虎 [47P] 里只剩 img_039.jpg 一张。
+                    # 现在按「页面声明张数 vs 目录里真实文件数」核对，差 2 张以上就不记完成，
+                    # 下一轮增量会自动回来补；收齐了才落进度库。
                     if success > 0 and not _bad_walk:
-                        self._mark_post_completed(save_dir, post_url, completed_urls)
+                        _decl = 0
+                        try:
+                            _ai2 = (_site_rules.album_info(post_html or '', post_url) or {}) if _site_rules else {}
+                            _decl = int(_ai2.get('photos') or 0)
+                        except Exception:
+                            _decl = 0
+                        if not _decl:
+                            try:
+                                _m2 = re.search(r'[\[\(（【]\s*(\d{1,4})\s*[Pp]\s*[\]\)）】]', title or '')
+                                if _m2:
+                                    _decl = int(_m2.group(1))
+                            except Exception:
+                                _decl = 0
+                        _have = self._count_album_files(post_save_dir) or success
+                        if _decl and _have + 2 < _decl:
+                            self._update_task(task_id, status='不完整(%d/%dP)' % (_have, _decl))
+                            self._log('  只收到 %d / 声明 %dP → 不记「已完成」，下轮增量自动补抓'
+                                      % (_have, _decl))
+                        else:
+                            self._mark_post_completed(save_dir, post_url, completed_urls)
                 else:
                     # v4.0.3：0 张图不能再「静默无图片」——用户看到的就是帖子凭空消失。
                     # 重抓两轮仍是 0，就记为失败，收尾日志里能看到是哪一条。
@@ -11715,6 +13816,16 @@ class ScraplingGrabberGUI:
     def _extract_images_from_page(self, page, url, html):
         """从页面提取图片链接"""
         import re
+        # ===== v4.2.25：pixiv 作品页：只用 _fetch_page 里接口取到的原图 =====
+        # 不走通用 DOM/HTML 猜测 —— pixiv 页面上混着头像、表情、推荐位、站点图标，
+        # 通用提取会把它们全当作品图下载（实测 60 张里只有 2 张是作品）。
+        if pixiv_artwork_id(url):
+            direct = getattr(self, '_cdp_direct_urls', None)
+            self._cdp_direct_urls = []
+            if direct:
+                return [u for u in direct if isinstance(u, str) and u.startswith('http')]
+            self._log('Pixiv: 未取到原图地址（可能需登录 / 作品已删或受限 / 未用 CDP 模式），本条跳过')
+            return []
         # ===== v4.2.3 e-hentai：图不在画廊页里，得进每张的 image page =====
         if _site_rules is not None and html:
             try:
@@ -12106,8 +14217,22 @@ class ScraplingGrabberGUI:
             self._log('  视频补齐完成: 新增 %d 个视频' % added)
         return added
 
-    def _download_image_list(self, img_urls, save_dir, max_threads, min_size, task_id=None, referer=None):
-        """下载图片列表，返回 (成功数, 失败数, 跳过数)；referer 用作防盗链来源页"""
+    def _download_image_list(self, img_urls, save_dir, max_threads, min_size, task_id=None, referer=None,
+                             _retry_ignore_min=False):
+        """下载图片列表，返回 (成功数, 失败数, 跳过数)；referer 用作防盗链来源页
+
+        _retry_ignore_min：内部用。一套图被「最小KB」整批挡死时，本函数会自动
+        以 min_size=0 重跑一遍（只重跑一次，见收尾处）。
+        """
+        # v4.2.19：两层目录（站名/模特）时给文件名加套图前缀，避免同模特多套图覆盖。
+        # 三层及以上的正常结构 → 前缀为空，文件名仍是 img_001.jpg。
+        _pfx = ''
+        try:
+            _pfx = self._dir_name_prefix.get(
+                os.path.normcase(os.path.abspath(save_dir)), '') or ''
+        except Exception:
+            _pfx = ''
+
         # 统一过滤无效URL（about:blank、模板残留、非图片静态资源等）
         _NON_IMG_EXT = ('.js', '.css', '.html', '.htm', '.php', '.json', '.xml', '.woff', '.woff2', '.ttf', '.ico')
         def _looks_like_img(u):
@@ -12189,6 +14314,10 @@ class ScraplingGrabberGUI:
         orig_ok = 0          # 换成原图的张数
         orig_skip = 0        # 原图推不出/拿不到 → 直接放弃的缩略图张数（v3.1.52）
         _prev_samples = []   # 跳过缩略图的样例地址（只打前几条，避免刷屏）
+        # v4.2.15：专门统计「因为小于最小KB被扔掉」的张数。
+        # 这是「套图标着 47P 却只落 1 张」的头号原因 —— 站点的正片本来就 30~90KB，
+        # 用户把最小尺寸填了 100，等于把正片全过滤了。收尾必须明确提示，不能静默。
+        small_skip = [0]
         start_time = time.time()
 
         def _cdp_fallback(url, idx):
@@ -12210,7 +14339,7 @@ class ScraplingGrabberGUI:
                     if e in _u:
                         _ext = e
                         break
-                fp = os.path.join(save_dir, 'img_%03d%s' % (idx + 1, _ext))
+                fp = os.path.join(save_dir, '%simg_%03d%s' % (_pfx, idx + 1, _ext))
                 if not self._cdp_download_image(url, fp) or not os.path.exists(fp):
                     return None
                 n = os.path.getsize(fp)
@@ -12229,6 +14358,7 @@ class ScraplingGrabberGUI:
                         os.remove(fp)
                     except Exception:
                         pass
+                    small_skip[0] += 1
                     self._log('跳过[浏览器通道 过小 %.1fKB < %dKB][%d/%d]: %s'
                               % (n / 1024.0, _fb_min, success + fail + skipped + 1,
                                  len(img_urls), url[:80]))
@@ -12390,6 +14520,7 @@ class ScraplingGrabberGUI:
                         # 原图都小于下限 → 换成更小的预览图没有意义，直接跳过这张
                         if reason.startswith('过小'):
                             skipped += 1
+                            small_skip[0] += 1
                             self._log('跳过[过小 %.1fKB < %dKB][%d/%d]: %s' % (len(content)/1024, _cur_min, success + fail + skipped, len(img_urls), img_url[:80]))
                             # 更新任务进度（跳过的也算处理过）
                             if task_id:
@@ -12468,7 +14599,7 @@ class ScraplingGrabberGUI:
                             if task_id:
                                 self._update_task(task_id, progress='%d/%d' % (success + fail + skipped, len(img_urls)))
                             return
-                    filename = 'img_%03d%s' % (idx + 1, ext)
+                    filename = '%simg_%03d%s' % (_pfx, idx + 1, ext)
                     filepath = os.path.join(save_dir, filename)
                     # 确保保存目录存在
                     os.makedirs(save_dir, exist_ok=True)
@@ -12590,6 +14721,34 @@ class ScraplingGrabberGUI:
         self._log('下载完成: 成功 %d, 失败 %d, 跳过 %d（其中黑名单地址预跳过 %d）, 总计 %d'
                   % (success, fail, skipped + pre_skipped, pre_skipped,
                      len(img_urls) + pre_skipped))
+        # v4.2.15：把「最小尺寸吃掉多少张」单独说清楚。
+        # 套图目录名写着 [47P]，里面只剩 img_039.jpg 一张 —— 就是这个阈值干的：
+        # 站点正片常常 30~90KB，最小尺寸填 100 等于把正片当广告图全滤掉。
+        # 以前只有一行行「跳过[过小 …]」刷过去，用户根本看不出是自己设的阈值。
+        if small_skip[0] > 0:
+            _total = len(img_urls)
+            _pct = (small_skip[0] * 100.0 / _total) if _total else 0
+            self._log('⚠ 其中 %d 张（占 %.0f%%）是被「最小图 %d KB」扔掉的，不是站点没有图。'
+                      % (small_skip[0], _pct, min_size))
+            if _pct >= 30:
+                self._log('   这套图很可能本来就偏小（正片 30~90KB 很常见）。'
+                          '要全收就把「最小KB」改成 0 再重抓这一套；'
+                          '目录里已有的不会重下，只补缺的。')
+
+        # v4.2.15：整批被阈值挡死 → 本套自动忽略阈值重下一遍（只重跑一次）。
+        # 理由：一套 69 张全被判「过小」时，用户看到的是空目录 / 1 张图，
+        # 这是最刺眼的「抓不全」。这时用户设的 100KB 显然是在过滤广告图，
+        # 不是想把这套正片整批扔掉。宁可多落几张广告图，也不能让整帖空着。
+        if (not _retry_ignore_min) and min_size > 0 and success == 0 \
+                and small_skip[0] >= 3 and small_skip[0] * 2 >= len(img_urls):
+            self._log('⚠ 本套 %d 张全部被「最小图 %dKB」挡住 → 自动忽略该阈值重下一遍'
+                      '（只有这一次，不再套用你的过滤设置）' % (len(img_urls), min_size))
+            try:
+                return self._download_image_list(img_urls, save_dir, max_threads, 0,
+                                                 task_id=task_id, referer=referer,
+                                                 _retry_ignore_min=True)
+            except Exception as _re:
+                self._log('   忽略阈值重下失败（保留本轮结果）: %s' % str(_re)[:100])
         return success, fail, skipped + pre_skipped
 
     def _cdp_scroll_sweep(self, send_cdp, direct_js, seen, sink, rounds=6,
@@ -12699,6 +14858,26 @@ class ScraplingGrabberGUI:
         from urllib.parse import urlparse
         domain = urlparse(url).netloc.replace('www.', '')
 
+        # 2026-12-06：mzitu 没有「单帖 HTML」，单页模式按「第一批列表」处理
+        try:
+            if _site_rules is not None and _site_rules.site_of(url) == 'mzitu':
+                self._log('识别为 mzitu（颜值即正义）→ 单页模式按「第一批列表」抓')
+                self._crawl_mzitu(url, save_dir, max_threads, timeout,
+                                  self._post_range_values()[1], min_size, single_batch=True)
+                return
+        except Exception as _mz_e:
+            self._log('mzitu 专用通道异常，回退通用流程: %s' % str(_mz_e)[:120])
+
+        # 2026-12-07：亚色图库单页模式 = 只抓第一批列表（或起始网址那一套）
+        try:
+            if _site_rules is not None and _site_rules.site_of(url) == 'yase':
+                self._log('识别为 yase（亚色图库）→ 单页模式')
+                self._crawl_yase(url, save_dir, max_threads, timeout,
+                                 self._post_range_values()[1], min_size, single_batch=True)
+                return
+        except Exception as _ys_e:
+            self._log('yase 专用通道异常，回退通用流程: %s' % str(_ys_e)[:120])
+
         # v3.1.50：没有外部任务行时（单帖模式 / 列表识别失败回退 / 详情页转单帖），
         # 自己占一行，否则整个抓取过程任务列表都是空的。
         if task_id is None:
@@ -12782,7 +14961,7 @@ class ScraplingGrabberGUI:
 
         # AI 看图调整策略：提取过少且AI可用时，让AI看页面判断加载方式并重新提取
         if len(img_urls) < 3 and (self.ai_ok or (self.ai_proc and self.ai_proc.poll() is None)) \
-                and self.render_mode_var.get() == '浏览器模式(CDP)':
+                and self._rp('render_mode_var', '') == '浏览器模式(CDP)':
             img_urls = self._ai_adjust_extract(url, html, img_urls)
 
         # 页面里的 HLS 视频（m3u8）：视频页常常只有封面图，所以图片为空也要抓视频
@@ -12886,6 +15065,13 @@ def _make_root():
 
 
 def main():
+    # ① 单实例：两个进程同时抓同一个站 = 互相覆盖 + 请求速率翻倍 + 配置互踩，
+    #    表现就是「每个图库都抓不全」。已有实例就把它的窗口拉到前台，本进程退出。
+    _ok, _mutex = _acquire_single_instance()
+    if not _ok:
+        return
+    # ② 跨线程 Tk 兜底：必须在建任何控件之前打，之后所有 *_var.get() 都安全。
+    _harden_tk_vars()
     root, dnd_ok = _make_root()
     root._wb_dnd = dnd_ok          # 必须在构造前挂上，__init__ 里要读它
     app = ScraplingGrabberGUI(root)

@@ -216,6 +216,353 @@ def _is_4k_host(host):
     return h in FOURKHD_SITE_HOSTS or h.endswith('.4khd.com')
 
 
+# ===== 2026-12-06 mzitu.click「颜值即正义」=====
+# 这个站是 Next.js(App Router) 纯前端壳，**页面里没有任何套图链接**：
+#   首页只渲染 <article class="group-card" data-group-id="283"> + 一个 <button>，
+#   点开是弹窗，图从 XHR 拿 —— 所以「翻列表页找 <a href>」那套在这里恒为 0 条。
+# 真实数据全在这两个 JSON 接口上（实测 2026-12-06）：
+#   列表 GET /api/groups?sort=latest&limit=50[&cursor=<next_cursor>][&period=1y|all]
+#        → {"data":{"items":[{id,blogger:{nickname},image_count,published_at,cover}],
+#                   "has_more":true,"next_cursor":"<base64>"}}
+#   详情 GET /api/groups/<id>
+#        → {"data":{blogger:{nickname},image_count,id,images:[{url,sort_order}]}}
+# 图片直链 https://x.mzitu.click/images/originals/<id>/<0000>-<md5>.jpg，**无防盗链**
+# （带不带 Referer 都是 200/165KB），原图 900x1200 约 100~200KB。
+# 注意：limit 上限 **48**（实测 48 正常、49/50 直接 400「分页大小无效」）；
+# sort 只认 latest / popular，period 只认 1y / all，其它值一律 400。
+MZ_SITE_HOSTS = {'mzitu.click', 'www.mzitu.click'}
+MZ_API_HOST = 'https://mzitu.click'
+MZ_LIMIT_MAX = 48
+
+
+def _is_mz_host(host):
+    h = (host or '').lower().split(':')[0]
+    # 只认站点主域；x.mzitu.click 是图片 CDN，不能被当成「帖子地址」
+    return h in MZ_SITE_HOSTS
+
+
+def mz_list_url(base_url='', sort=None, period=None, limit=MZ_LIMIT_MAX, cursor=None):
+    """拼列表接口地址。
+
+    base_url 是用户在界面上填的那个 mzitu 地址：允许 `https://mzitu.click/?sort=popular&period=1y`
+    这种写法把排序带进来（和网页上三个按钮一致），没带就默认 latest。
+    """
+    from urllib.parse import urlsplit, parse_qsl
+    q = {}
+    try:
+        for k, v in parse_qsl(urlsplit(base_url or '').query, keep_blank_values=False):
+            q[k.lower()] = v
+    except Exception:
+        pass
+    s = (sort or q.get('sort') or 'latest').lower()
+    if s not in ('latest', 'popular'):
+        s = 'latest'
+    p = (period or q.get('period') or '').lower()
+    if p not in ('1y', 'all'):
+        p = ''
+    parts = ['sort=%s' % s, 'limit=%d' % max(1, min(int(limit or MZ_LIMIT_MAX), MZ_LIMIT_MAX))]
+    if p:
+        parts.append('period=%s' % p)
+    if cursor:
+        from urllib.parse import quote
+        parts.append('cursor=%s' % quote(str(cursor), safe=''))
+    return '%s/api/groups?%s' % (MZ_API_HOST, '&'.join(parts))
+
+
+def mz_group_api(gid):
+    return '%s/api/groups/%s' % (MZ_API_HOST, str(gid).strip())
+
+
+def mz_parse_list(text):
+    """列表 JSON → {'items': [...], 'has_more': bool, 'next_cursor': str}
+
+    items 里每一项都归一成：
+      {id, nickname, image_count, published_at, cover}
+    """
+    import json as _json
+    out = {'items': [], 'has_more': False, 'next_cursor': ''}
+    try:
+        d = _json.loads(text or '{}')
+    except Exception:
+        return out
+    data = (d or {}).get('data') or {}
+    for it in (data.get('items') or []):
+        if not isinstance(it, dict):
+            continue
+        b = it.get('blogger') or {}
+        out['items'].append({
+            'id': str(it.get('id') or '').strip(),
+            'nickname': str(b.get('nickname') or '').strip(),
+            'image_count': int(it.get('image_count') or 0),
+            'published_at': str(it.get('published_at') or ''),
+            'cover': ((it.get('cover') or {}).get('url') or ''),
+        })
+    out['has_more'] = bool(data.get('has_more'))
+    out['next_cursor'] = str(data.get('next_cursor') or '')
+    return out
+
+
+def mz_parse_group(text):
+    """详情 JSON → {'id','nickname','image_count','published_at','images':[url,...]}
+
+    images 按 sort_order 排序；顺手把 `?` 后面的 query 去掉（CDN 直链用不上）。
+    """
+    import json as _json
+    out = {'id': '', 'nickname': '', 'image_count': 0, 'published_at': '', 'images': []}
+    try:
+        d = _json.loads(text or '{}')
+    except Exception:
+        return out
+    data = (d or {}).get('data') or {}
+    if not isinstance(data, dict):
+        return out
+    b = data.get('blogger') or {}
+    out['id'] = str(data.get('id') or '').strip()
+    out['nickname'] = str(b.get('nickname') or '').strip()
+    out['image_count'] = int(data.get('image_count') or 0)
+    out['published_at'] = str(data.get('published_at') or '')
+    rows = []
+    for im in (data.get('images') or []):
+        if not isinstance(im, dict):
+            continue
+        u = str(im.get('url') or '').strip()
+        if not u:
+            continue
+        rows.append((int(im.get('sort_order') or 0), u.split('?')[0]))
+    rows.sort(key=lambda x: x[0])
+    out['images'] = [u for _o, u in rows]
+    return out
+
+
+def mz_folder_name(gid, nickname='', photos=0, published_at=''):
+    """套图文件夹名：`2026-12-06 8P 283`
+
+    这个站没有标题，只有「谁 + 哪天 + 几张」。日期在前是为了目录按时间自然排序；
+    末尾带组号，是因为同一个模特一天可能发好几组（光靠日期会互相覆盖）。
+    """
+    day = ''
+    p = str(published_at or '')
+    if len(p) >= 10 and p[4] == '-' and p[7] == '-':
+        day = p[:10]
+    if not day:
+        import time as _t
+        day = _t.strftime('%Y-%m-%d')
+    n = int(photos or 0)
+    bits = [day]
+    if n > 0:
+        bits.append('%dP' % n)
+    if str(gid or '').strip():
+        bits.append(str(gid).strip())
+    return ' '.join(bits)
+
+
+def mz_post_key(gid):
+    """进度库里的「帖子地址」用 API 地址，这样 _is_post_url 认得出、也不会跟网页混"""
+    return mz_group_api(gid)
+
+
+def mz_album_info(text, url=''):
+    """给 album_info() 用的分支：把详情 JSON 说成相册信息"""
+    g = mz_parse_group(text)
+    info = {'site': 'mzitu', 'album': g['id'], 'photos': g['image_count'],
+            'videos': 0, 'width': 4, 'dir': 'photos',
+            'title': mz_folder_name(g['id'], g['nickname'], g['image_count'], g['published_at']),
+            'tags': [g['nickname']] if g['nickname'] else [],
+            'kind': 'album',
+            'evidence': 'api image_count=%s' % g['image_count']}
+    return info
+
+
+# ===== 2026-12-07 亚色图库 yase.im =====
+# Laravel 站，结构很规矩，但有两个坑（用户原话「好多都不是的」就是第一个）：
+#   1) 详情页里的 <img> 分两类：
+#        <img class="block my-1" ... title="标题(1)">   ← 本套正图，一页 10 张
+#        <img class="rounded-lg shadow-sm w-full" ...>  ← 底部「相关推荐」缩略图，
+#                                                        12 张全是别的套的封面
+#      通用提取会把推荐位一起抓下来 → 目录里一半是别的模特。
+#      必须只认 class="block my-1" 且 title 尾部有 (数字) 的。
+#   2) 一套图能到 160+ 张（17 页 × 10 张）。2026-12-07 用户确认：要全部，不截断。
+# 另外：站点没有 /models/ 页，标题里的模特名位置不固定（"日本寫真集 田野憂 我的房間"），
+#      没法可靠切出模特层，所以默认目录是两层「亚色图库\<套图标题>」。
+YASE_SITE_HOSTS = {'yase.im', 'www.yase.im'}
+YASE_MAX_PHOTOS = 0           # 每套最多抓多少张（0 = 不限，默认整套全抓）
+YASE_PER_PAGE = 10            # 详情页每页正图数（实测），仅用于估算页数
+
+
+def _is_yase_host(host):
+    h = (host or '').lower()
+    return h in YASE_SITE_HOSTS or h.endswith('.yase.im')
+
+
+_RE_YS_ALBUM = re.compile(r'/albums/([0-9a-fA-F]{16,})')
+_RE_YS_TAG = re.compile(r'<img\b[^>]*>', re.S)
+_RE_YS_ATTR = re.compile(r'([a-zA-Z_:][-a-zA-Z0-9_:.]*)\s*=\s*"([^"]*)"', re.S)
+_RE_YS_TITLE_N = re.compile(r'\(\s*(\d+)\s*\)\s*$')
+
+
+def yase_album_id(url):
+    """从 /albums/<md5> 里取套图 ID；不是详情页返回 ''"""
+    m = _RE_YS_ALBUM.search(str(url or ''))
+    return m.group(1).lower() if m else ''
+
+
+def yase_list_url(base_url='', page=1):
+    """列表页翻页：https://yase.im?page=N（分类页保留路径：/categories/xxx?page=N）"""
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    try:
+        sp = urlsplit(str(base_url or YASE_API_HOST))
+    except Exception:
+        sp = urlsplit(YASE_API_HOST)
+    q = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k != 'page']
+    if page and int(page) > 1:
+        q.append(('page', str(int(page))))
+    return urlunsplit((sp.scheme or 'https', sp.netloc or 'yase.im',
+                       sp.path or '/', urlencode(q), ''))
+
+
+def yase_page_url(base_url, page):
+    """详情页翻页：/albums/<id>?page=N"""
+    from urllib.parse import urlsplit, urlunsplit, parse_qsl, urlencode
+    try:
+        sp = urlsplit(str(base_url or ''))
+    except Exception:
+        return base_url
+    q = [(k, v) for k, v in parse_qsl(sp.query, keep_blank_values=True) if k != 'page']
+    if page and int(page) > 1:
+        q.append(('page', str(int(page))))
+    return urlunsplit((sp.scheme or 'https', sp.netloc, sp.path, urlencode(q), ''))
+
+
+YASE_API_HOST = 'https://yase.im'
+
+
+def _ys_attrs(tag):
+    return {k.lower(): _html.unescape(v) for k, v in _RE_YS_ATTR.findall(tag or '')}
+
+
+def _ys_max_page(html):
+    """从分页条取最大页码：aria-label="Go to page 17" 或 ?page=17"""
+    mx = 0
+    for m in re.finditer(r'Go to page (\d+)', html or ''):
+        try:
+            mx = max(mx, int(m.group(1)))
+        except Exception:
+            pass
+    for m in re.finditer(r'[?&]page=(\d+)', html or ''):
+        try:
+            mx = max(mx, int(m.group(1)))
+        except Exception:
+            pass
+    return mx
+
+
+def yase_parse_list(html):
+    """列表页 → {'items': [{url, id, title, cover, date}], 'max_page': N}
+
+    卡片结构（实测）：
+        <a href="https://yase.im/albums/<md5>" target="_blank">
+            <img src="..." alt="标题" class="rounded-lg shadow-sm w-full ...">
+        </a>
+        <time datetime="2026-10-31" ...>2026-10-31</time>
+        <h2 class="font-semibold">标题</h2>
+    """
+    items, seen = [], set()
+    # 以 <a href=".../albums/xxx"> 为锚点切块，块内找 alt / h2 / time
+    for m in re.finditer(r'<a[^>]+href="(https?://[^"]*/albums/[0-9a-fA-F]{16,})"[^>]*>(.*?)</a>',
+                         html or '', re.S):
+        url, inner = m.group(1), m.group(2)
+        aid = yase_album_id(url)
+        if not aid or aid in seen:
+            continue
+        title, cover = '', ''
+        for tag in _RE_YS_TAG.findall(inner):
+            a = _ys_attrs(tag)
+            if not cover and a.get('src'):
+                cover = a['src']
+            if not title and a.get('alt'):
+                title = a['alt'].strip()
+        if not title:
+            mh = re.search(r'<h2[^>]*>(.*?)</h2>', inner, re.S)
+            if mh:
+                title = _html.unescape(_RE_TAG_STRIP.sub(' ', mh.group(1))).strip()
+        if not title:
+            continue
+        seen.add(aid)
+        items.append({'url': url, 'id': aid, 'title': title, 'cover': cover, 'date': ''})
+    # 日期：卡片紧跟一个 <time datetime="...">，按顺序补
+    dates = re.findall(r'<time[^>]*datetime="([^"]*)"', html or '')
+    for i, d in enumerate(dates[:len(items)]):
+        items[i]['date'] = d.strip()
+    return {'items': items, 'max_page': _ys_max_page(html)}
+
+
+def yase_parse_album(html, page=1):
+    """详情页 → {'title':..., 'images': [url], 'max_page': N, 'count': n}
+
+    只收正图：class 含 `block my-1`，且 title/alt 尾部是 `(数字)`。
+    推荐位（class="rounded-lg shadow-sm w-full"、无 title）一律不要 —— 那是别的套的封面。
+    """
+    imgs, seen = [], set()
+    for tag in _RE_YS_TAG.findall(html or ''):
+        a = _ys_attrs(tag)
+        cls = a.get('class', '')
+        if 'block my-1' not in cls:
+            continue
+        src = (a.get('src') or '').strip()
+        if not src or src.startswith(('data:', 'about:', 'blob:')):
+            continue
+        # 统计像素 / 站点图标之类混进来的
+        low = src.lower()
+        if 'histats.com' in low or low.endswith(('.gif', '.svg')) and 'imgbox' not in low:
+            continue
+        if src in seen:
+            continue
+        seen.add(src)
+        imgs.append(src)
+    # 标题
+    title = ''
+    mh = re.search(r'<h1[^>]*>(.*?)</h1>', html or '', re.S)
+    if mh:
+        title = _html.unescape(_RE_TAG_STRIP.sub(' ', mh.group(1))).strip()
+    if not title:
+        mt = re.search(r'<title>(.*?)</title>', html or '', re.S)
+        if mt:
+            title = _html.unescape(mt.group(1)).strip()
+    return {'title': title, 'images': imgs, 'max_page': _ys_max_page(html), 'count': len(imgs)}
+
+
+def yase_folder_name(title):
+    """套图目录名：标题去掉站点后缀"""
+    t = clean_title(title or '', '')
+    return safe_dirname(t, fallback='未命名套图', limit=80)
+
+
+def yase_post_key(aid):
+    """进度库里的帖子地址（用详情页地址，_is_post_url 认得出）"""
+    return '%s/albums/%s' % (YASE_API_HOST, aid)
+
+
+def yase_album_info(html, url=''):
+    """给 album_info() 用的分支。photos 报「本次会抓的张数」，不是站点总数 ——
+    用户若给这个站配了张数上限（_limits.yase），按总数核对会永远判「不完整」
+    并反复重抓，所以这里要按上限收敛。默认不限 → 就是总数。"""
+    a = yase_parse_album(html or '')
+    n = a['count'] or 0
+    cap = site_photo_cap('yase', YASE_MAX_PHOTOS)
+    # 总张数：前 (max_page-1) 页满页 + 本页张数。单看本页会报 10 张，
+    # 实际抓整套 → 核对逻辑当场判「超收」，所以必须按总数算。
+    total = n
+    if a['max_page'] >= 2 and n:
+        total = (a['max_page'] - 1) * YASE_PER_PAGE + n
+    return {'site': 'yase', 'album': yase_album_id(url) or '',
+            'photos': (min(total, cap) if cap else total),
+            'videos': 0, 'width': 4, 'dir': 'photos',
+            'title': yase_folder_name(a['title']),
+            'tags': [], 'kind': 'album',
+            'evidence': '本页 %d 张 / 共 %d 页 ≈ %d 张（上限 %s）'
+                        % (n, a['max_page'], total, cap or '不限')}
+
+
 # ===== v4.2.3 e-hentai / exhentai =====
 # 画廊页里**一张图都没有**：缩略图是 CSS 雪碧图
 #   <div id="gdt" class="gt200"><a href=".../s/<key>/<gid>-1">
@@ -535,6 +882,10 @@ def site_of(url):
         return '4khd'
     if _is_eh_host(host):
         return 'ehentai'
+    if _is_mz_host(host):
+        return 'mzitu'
+    if _is_yase_host(host):
+        return 'yase'
     return None
 
 
@@ -553,6 +904,8 @@ SITE_DISPLAY = {
     'lesmao': '蕾丝猫',
     '4khd': '4KHD',
     'ehentai': 'E-Hentai',
+    'mzitu': '颜值即正义',
+    'yase': '亚色图库',
 }
 
 _NO_MODEL_DIR = '未识别模特'
@@ -995,7 +1348,7 @@ def resolve_model_dir(root, site_dir, model_dir, log=None, page_html='', url='')
 
 
 _RE_TITLE_SITE_SUFFIX = re.compile(
-    r'\s*[-–—|]\s*(?:小黄书\s*xChina|xChina|蕾丝猫|爱妹子|4KHD|小姐姐么|绅士漫画|E-?Hentai(?:\s+Galleries)?)\s*$', re.I)
+    r'\s*[-–—|]\s*(?:小黄书\s*xChina|xChina|蕾丝猫|爱妹子|4KHD|小姐姐么|绅士漫画|颜值即正义|E-?Hentai(?:\s+Galleries)?)\s*$', re.I)
 _RE_TITLE_PAGE_SUFFIX = re.compile(r'\s*[-_—]\s*第\s*\d+\s*页\s*$')
 _RE_TITLE_VIEWER_IDX = re.compile(r'\s*\(\s*\d+\s*/\s*\d+\s*\)\s*$')
 
@@ -1796,7 +2149,258 @@ def split_series(name):
     return m.group(1).strip(), m.group(2).strip()
 
 
+# ===== 2026-12-06 站点自定义目录规则（layout templates）=====
+# 需求：「能单独针对这网站制定储存规则吗」。
+# 硬编码的三层结构改一次就得重新打包，所以把「目录结构」抽成配置：
+#
+#   %USERPROFILE%\.scrapling_grabber_layouts.json
+#   {
+#     "_doc": "...",
+#     "mzitu":  "{site}/{model}/{date} {photos_p} {id}",
+#     "xchina": "{site}/{model}/{title}"
+#   }
+#
+# 没配的站点完全走原来的逻辑，行为零变化；配了就用模板渲染，`/` 或 `\` 都当分层。
+LAYOUT_CONFIG_PATH = os.path.join(os.path.expanduser('~'), '.scrapling_grabber_layouts.json')
+
+_LAYOUT_LOCK = threading.Lock()
+_LAYOUT_CACHE = {'mtime': None, 'data': {}}
+
+
+def layout_config(reload=False):
+    """读目录规则配置（按 mtime 自动失效，改完 JSON 不用重启程序）"""
+    p = LAYOUT_CONFIG_PATH
+    try:
+        mt = os.path.getmtime(p)
+    except Exception:
+        return {}
+    with _LAYOUT_LOCK:
+        if not reload and _LAYOUT_CACHE.get('mtime') == mt:
+            return _LAYOUT_CACHE.get('data') or {}
+    data = {}
+    try:
+        with open(p, 'r', encoding='utf-8-sig') as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                k = str(k or '').strip().lower()
+                if not k or k.startswith('_'):
+                    continue          # `_doc` 这类是注释，不是站点
+                if isinstance(v, str) and v.strip():
+                    data[k] = v.strip()
+    except Exception:
+        data = {}
+    with _LAYOUT_LOCK:
+        _LAYOUT_CACHE['mtime'] = mt
+        _LAYOUT_CACHE['data'] = data
+    return data
+
+
+def site_photo_cap(site_key, default=0):
+    """该站点每套最多抓多少张（0 = 不限）。
+
+    配置在目录规则文件（~/.scrapling_grabber_layouts.json）的 `_limits` 段：
+        { "_doc": "...", "_limits": { "yase": 0 }, "mzitu": "{site}/{model}" }
+    这样用户想给某个站限张数不用重新打包，界面上也能改。
+    """
+    key = str(site_key or '').strip().lower()
+    if not key:
+        return default
+    try:
+        with open(LAYOUT_CONFIG_PATH, 'r', encoding='utf-8-sig') as f:
+            raw = json.load(f)
+    except Exception:
+        return default
+    lim = (raw or {}).get('_limits') if isinstance(raw, dict) else None
+    if not isinstance(lim, dict):
+        return default
+    for k, v in lim.items():
+        if str(k or '').strip().lower() != key:
+            continue
+        try:
+            n = int(v)
+        except Exception:
+            return default
+        return max(0, n)
+    return default
+
+
+def site_cap_default(site_key):
+    """站点在「配置里没写 _limits」时的默认张数上限（0 = 不限）。
+
+    为什么单独一个函数：yase 的上限以前只硬编码在抓取函数里，界面那边用
+    site_photo_cap(key, 0) 显示 → 输入框和实际抓取用两套值。
+    现在界面和抓取共用这张表，显示值 = 生效值。
+    yase 默认 0（整套全抓），要截断就自己在界面上填数字。
+    """
+    return {'yase': YASE_MAX_PHOTOS}.get(str(site_key or '').strip().lower(), 0)
+
+
+def layout_template(url='', site_key=''):
+    """该站点生效的模板；先按站点 key 找，再按域名找，都没有返回 ''"""
+    try:
+        cfg = layout_config()
+    except Exception:
+        return ''
+    key = (site_key or site_of(url) or '').strip().lower()
+    if key and key in cfg:
+        return cfg[key]
+    try:
+        host = (urlsplit(url or '').netloc or '').lower().split(':')[0]
+    except Exception:
+        return ''
+    if host.startswith('www.'):
+        host = host[4:]
+    return cfg.get(host, '')
+
+
+class _LayoutDict(dict):
+    """模板变量查不到时**原样保留** `{xxx}`
+
+    故意不替换成空串：写错变量名（`{modle}`）会在目录名里明晃晃留一个
+    `{modle}`，用户一眼就看见；替换成空串则是目录悄悄塌一层，最难查。
+    """
+
+    def __missing__(self, key):
+        return '{%s}' % key
+
+
+_LAYOUT_LAYER_SPLIT = re.compile(r'[\\/]+')
+
+
+def render_layout(tpl, ctx):
+    """`{site}/{model}/{date}` → ['颜值即正义', '文子oil', '2026-12-06 8P 283']
+
+    - `\\` 与 `/` 都当分层符（Windows 用户习惯反斜杠）
+    - 渲染后为空的层直接丢掉（模特名没取到时不留一层空目录）
+    - 层内连续空白压成一个空格；不做非法字符替换，交给调用方 safe_dirname
+    """
+    t = str(tpl or '').strip()
+    if not t:
+        return []
+    try:
+        s = t.format_map(_LayoutDict(ctx or {}))
+    except Exception:
+        return []
+    out = []
+    for seg in _LAYOUT_LAYER_SPLIT.split(s):
+        seg = re.sub(r'\s+', ' ', seg).strip(' .')
+        if seg:
+            out.append(seg)
+    return out
+
+
+def layout_ctx_for(site_key, parts, page_html='', url='', title=''):
+    """给模板准备变量。
+
+    思路：先用「默认逻辑」算出 parts（站名/模特/套图），把它映射成
+    site/model/title，再补站点特有的 date/photos/id —— 模板与默认逻辑
+    共用同一套解析，不重复实现一遍。
+
+    可用变量：
+        {site}     站名（显示名，如 颜值即正义）
+        {model}    模特名（取不到为空 → 该层自动消失）
+        {title}    默认逻辑算出来的套图文件夹名
+        {date}     YYYY-MM-DD      {ymd} YYYYMMDD
+        {year} {month} {day}
+        {photos}   张数（数字）    {photos_p} 8P（0 张时为空）
+        {id}       组号/相册 ID
+        {host}     域名（不含 www.）
+        {site_key} 站点标识（mzitu / xchina …）
+    """
+    parts = [str(p) for p in (parts or []) if str(p or '').strip()]
+    site = parts[0] if parts else ''
+    # v4.2.20：默认只有两层（站名/套图，如亚色图库、e-hentai）时，第二层就是套图名。
+    # 以前这里留空，导致用户给这类站点配 {site}/{model} 会渲染成一层 → 所有套图挤一起。
+    if len(parts) >= 3:
+        model, folder = parts[1], parts[-1]
+    elif len(parts) == 2:
+        model, folder = parts[1], parts[1]
+    else:
+        model, folder = '', (parts[-1] if parts else '')
+    ctx = {'site': site, 'model': model, 'title': folder, 'folder': folder,
+           'date': '', 'ymd': '', 'year': '', 'month': '', 'day': '',
+           'photos': '', 'photos_p': '', 'id': '',
+           'host': '', 'site_key': site_key or ''}
+    try:
+        host = (urlsplit(url or '').netloc or '').lower().split(':')[0]
+        ctx['host'] = host[4:] if host.startswith('www.') else host
+    except Exception:
+        pass
+
+    if site_key == 'mzitu':
+        g = mz_parse_group(page_html or '')
+        day = str(g.get('published_at') or '')[:10]
+        if len(day) == 10 and day[4] == '-' and day[7] == '-':
+            ctx['date'] = day
+            ctx['ymd'] = day.replace('-', '')
+            ctx['year'], ctx['month'], ctx['day'] = day[:4], day[5:7], day[8:10]
+        n = int(g.get('image_count') or 0)
+        if n > 0:
+            ctx['photos'] = str(n)
+            ctx['photos_p'] = '%dP' % n
+        ctx['id'] = str(g.get('id') or '')
+        if not ctx['model'] and g.get('nickname'):
+            ctx['model'] = clean_model(g['nickname'])
+    else:
+        m = re.search(r'/(?:album|photos?|post|thread|gallery|model)[/_\-]?(\d{3,})',
+                      url or '', re.I)
+        if m:
+            ctx['id'] = m.group(1)
+    return ctx
+
+
+def flat_name_prefix(url, parts, page_html='', title=''):
+    """两层目录（没有独立的「套图」层）时，给图片文件名加的前缀。
+
+    v4.2.19：用户要「网站 / 模特」两层。但文件名固定是 `img_001.jpg`，
+    同一个模特的两套图落进同一个目录 → 后一套直接覆盖前一套（静默丢图）。
+    所以层数不足 3 时给文件名加套图标识：`283_img_001.jpg`。
+
+    返回 `''` 表示不需要前缀（正常三层 / 没配模板），行为完全不变。
+    """
+    try:
+        tpl = layout_template(url or '')
+        if not tpl:
+            return ''
+        if len([p for p in (parts or []) if str(p or '').strip()]) >= 3:
+            return ''
+        ctx = layout_ctx_for(site_of(url or ''), parts,
+                             page_html or '', url or '', title or '')
+    except Exception:
+        return ''
+    # 组号最好认；没有组号就用日期，最后才退回标题
+    for k in ('id', 'ymd', 'date'):
+        v = str(ctx.get(k) or '').strip()
+        if v:
+            v = safe_dirname(v, fallback='', limit=24)
+            if v:
+                return v + '_'
+    v = safe_dirname(str(title or ctx.get('title') or ''), fallback='', limit=24)
+    return (v + '_') if v else ''
+
+
 def save_subpath(page_html, url, title=''):
+    """拼保存路径（尚未 sanitize，调用方再走 safe_dirname）
+
+    v4.2.17：先算默认 parts，再让「站点目录模板」接管（配置见 layout_config）。
+    """
+    parts = _save_subpath_default(page_html, url, title)
+    try:
+        tpl = layout_template(url)
+        if tpl:
+            got = render_layout(tpl, layout_ctx_for(site_of(url), parts,
+                                                    page_html, url, title))
+            # 至少两层（站名 + 一层内容）：渲染成一层说明模板里全是取不到的变量，
+            # 所有套图会挤进同一个目录 → 宁可回退默认
+            if got and len(got) >= 2:
+                return got
+    except Exception:
+        pass
+    return parts
+
+
+def _save_subpath_default(page_html, url, title=''):
     """拼保存路径（尚未 sanitize，调用方再走 safe_dirname）
 
     v4.2.8：固定**三层** `站名 / 模特名 / 套图文件夹`
@@ -1814,6 +2418,19 @@ def save_subpath(page_html, url, title=''):
     # v4.2.3：e-hentai 没有「模特」概念，一个画廊就是一个目录：E-Hentai\<画廊名>
     if site_of(url) == 'ehentai':
         return [site, clean_title(title, url) or '未命名画廊']
+    # 2026-12-06：mzitu 的「模特」来自接口字段 blogger.nickname，页面本身没有 <h1>
+    if site_of(url) == 'mzitu':
+        g = mz_parse_group(page_html or '')
+        model = clean_model(g['nickname']) or _NO_MODEL_DIR
+        folder = (title or '').strip() or mz_folder_name(g['id'], g['nickname'],
+                                                         g['image_count'], g['published_at'])
+        return [site, model, folder]
+    # 2026-12-07：亚色图库没有模特页，标题里的模特名位置不固定，硬切会把
+    # 「日本寫真集」当人名。这里只给两层「站名 / 套图标题」，一套一个目录，不冲突。
+    if site_of(url) == 'yase':
+        a = yase_parse_album(page_html or '')
+        folder = yase_folder_name((title or '').strip() or a['title'])
+        return [site, folder]
     # v4.2.9：列表页卡片第二行（结构化、覆盖率最高）优先，
     # 详情页 /model/ 胶囊与标题猜测依次降为兜底。
     model = clean_model(card_model(url) or model_name(page_html, url)) or _NO_MODEL_DIR
@@ -1872,6 +2489,11 @@ def album_info(page_html, url=''):
         return _ls_album_info(h, url)
     if site_of(url) == '4khd':
         return _4k_album_info(h, url)
+    if site_of(url) == 'mzitu':
+        # 这个站的「页面」其实是 /api/groups/<id> 的 JSON，直接读里面的 image_count
+        return mz_album_info(h, url)
+    if site_of(url) == 'yase':
+        return yase_album_info(h, url)
 
     m = _RE_ALBUM_ID.search(url or '')
     if m:

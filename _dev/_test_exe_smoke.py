@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""v4.2.8 exe 冒烟：启动 → 读主窗口标题 → 结束整个进程树
+"""v4.2.9 exe 冒烟：启动 → 读主窗口标题 → 结束整个进程树
 
 不联网、不点「开始抓取」，只确认打包出来的 exe 真能拉起窗口且版本号正确。
 onefile 会 fork 子进程跑实际 GUI，所以按窗口所属 pid 用 taskkill /T 连树收掉，
@@ -11,7 +11,7 @@ import sys
 import time
 from ctypes import wintypes
 
-EXE = r"L:\工作流\小工具\全能网页助手\全能网页助手_GUI_v4.2.8.exe"
+EXE = r"L:\工作流\小工具\全能网页助手\全能网页助手_GUI_v4.2.9.exe"
 CB = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
 
@@ -42,8 +42,8 @@ def main():
         for _ in range(25):
             time.sleep(1)
             hits = find_window()
-            # 只认 v4.2.8；万一有旧版残留窗口，别让它抢先结束循环
-            if any('v4.2.8' in t for t, _ in hits):
+            # 只认 v4.2.9；万一有旧版残留窗口，别让它抢先结束循环
+            if any('v4.2.9' in t for t, _ in hits):
                 break
     finally:
         for _title, pid in hits:
@@ -56,7 +56,7 @@ def main():
         except Exception:
             pass
     print('窗口标题:', [t for t, _ in hits])
-    ok = any('v4.2.8' in t for t, _ in hits)
+    ok = any('v4.2.9' in t for t, _ in hits)
     print('SMOKE:', 'PASS' if ok else 'FAIL')
     return 0 if ok else 1
 
